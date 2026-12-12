@@ -25,7 +25,7 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.entities import AgentEvent, Document, Extraction
 from app.models.enums import DocStatus, DocType, TxnDirection, TxnStatus
-from app.services.confidence import compute_overall_confidence
+from app.services.confidence import ConfidenceWeights, compute_overall_confidence
 from app.services.embeddings import EmbeddingService, get_embedding_service
 from app.services.ledger import post_transaction
 from app.services.llm import GroqLLMService
@@ -396,11 +396,17 @@ def _validate_node(state: PipelineState, config: RunnableConfig) -> dict[str, An
             today=rt.today,
         )
         uncertain = list(extraction.uncertain_fields or [])
+        weights = (
+            None
+            if rt.config.use_ocr_crosscheck
+            else ConfidenceWeights(classifier=0.20, validators=0.60, ocr_agreement=0.0, certainty=0.20)
+        )
         overall = compute_overall_confidence(
             classifier_confidence=doc.doc_type_confidence,
             validation_results=results,
             ocr_agreement_score=ocr_score,
             uncertain_fields=uncertain,
+            weights=weights,
         )
         extraction.validation_results = [dict(r) for r in results]
         extraction.overall_confidence = overall

@@ -281,6 +281,10 @@ async def test_document_process_approve_corrections_and_reject_flow(
         assert detail.status_code == 200
         body = detail.json()
         assert body["status"] == "needs_review"
+
+        img_resp = await client.get(f"/documents/{doc_id}/image?page=1", headers=headers)
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"].startswith("image/")
         assert body["extraction"]["fields"]["vendor_name"] == "Wrong Vendor Name"
         assert len(body["validation_results"]) >= 1
         assert body["mapping"]["transaction_status"] == "draft"

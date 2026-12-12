@@ -23,8 +23,8 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import JSONResponse
-from sqlalchemy import delete, select
+from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.agents.graph import run_pipeline
@@ -367,7 +367,64 @@ def list_documents(
         stmt = stmt.where(Document.status == status_filter)
     stmt = stmt.order_by(Document.created_at.desc())
     docs = db.scalars(stmt).all()
-    return [DocumentSummary.model_validate(d) for d in docs]
+    if not docs:
+        return []
+
+    doc_ids = [d.id for d in docs]
+    latest_subq = (
+        select(
+            Extraction.document_id,
+            func.max(Extraction.version).label("max_ver"),
+        )
+        .where(Extraction.document_id.in_(doc_ids))
+        .group_by(Extraction.document_id)
+        .subquery()
+    )
+    latest_exts = db.scalars(
+        select(Extraction).join(
+            latest_subq,
+            (Extraction.document_id == latest_subq.c.document_id)
+            & (Extraction.version == latest_subq.c.max_ver),
+        )
+    ).all()
+    conf_by_doc = {ext.document_id: ext.overall_confidence for ext in latest_exts}
+
+    summaries: list[DocumentSummary] = []
+    for d in docs:
+        summary = DocumentSummary.model_validate(d)
+        summary.overall_confidence = conf_by_doc.get(d.id)
+        summaries.append(summary)
+    return summaries
+
+
+@router.get("/{document_id}/image")
+def get_document_image(
+    document_id: uuid.UUID,
+    page: int = Query(default=1, ge=1),
+    raw: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Serve a preprocessed page image (or raw upload if non-PDF) for the org's document."""
+    doc = _get_org_document(db, document_id, current_user.org_id)
+    if not raw:
+        pages, _ = _collect_existing_pages(doc)
+        if pages:
+            if page > len(pages):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Page {page} not found (document has {len(pages)} pages).",
+                )
+            target = pages[page - 1]
+            return FileResponse(path=target, media_type="image/jpeg")
+
+    src = Path(doc.file_path)
+    if not src.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document file is missing from storage.",
+        )
+    return FileResponse(path=src, media_type=doc.mime_type or "application/octet-stream")
 
 
 @router.get("/{document_id}", response_model=DocumentDetailResponse)

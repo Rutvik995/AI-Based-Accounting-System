@@ -65,6 +65,7 @@ class DocumentSummary(BaseModel):
     page_count: int
     doc_type: DocType
     doc_type_confidence: Decimal | None = None
+    overall_confidence: Decimal | None = None
     status: DocStatus
     created_at: datetime
 
@@ -135,6 +136,7 @@ class DocumentDetailResponse(BaseModel):
     page_count: int
     doc_type: DocType
     doc_type_confidence: Decimal | None = None
+    overall_confidence: Decimal | None = None
     status: DocStatus
     created_at: datetime
     extraction: ExtractionDetailOut | None = None

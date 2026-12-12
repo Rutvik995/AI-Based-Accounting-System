@@ -9,6 +9,7 @@ from app.schemas.extraction import (
     InvoiceLineItem,
     InvoiceOrReceipt,
 )
+from app.schemas.mapping import MappedJournalLine, MappingDecision, MappingResult
 
 __all__ = [
     "BankStatement",
@@ -20,4 +21,7 @@ __all__ = [
     "ExpenseListRow",
     "InvoiceLineItem",
     "InvoiceOrReceipt",
+    "MappedJournalLine",
+    "MappingDecision",
+    "MappingResult",
 ]

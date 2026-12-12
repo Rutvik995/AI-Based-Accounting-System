@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -92,6 +92,11 @@ class TransactionCreate(BaseModel):
     approved_by: uuid.UUID | None = None
     memo: str | None = None
 
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _validate_amount_decimal(cls, value: Any) -> Decimal:
+        return _require_decimal(value, "amount")
+
 
 class JournalLineInput(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -100,6 +105,11 @@ class JournalLineInput(BaseModel):
     account_name: str | None = None
     debit: Decimal = ZERO
     credit: Decimal = ZERO
+
+    @field_validator("debit", "credit", mode="before")
+    @classmethod
+    def _validate_money_decimal(cls, value: Any, info: Any) -> Decimal:
+        return _require_decimal(value, info.field_name)
 
 
 def _require_decimal(value: Any, field_name: str) -> Decimal:
@@ -189,7 +199,10 @@ def _coerce_txn_data(txn_data: TransactionCreate | Mapping[str, Any]) -> Transac
     if isinstance(txn_data, TransactionCreate):
         return txn_data
     if isinstance(txn_data, Mapping):
-        return TransactionCreate(**dict(txn_data))
+        try:
+            return TransactionCreate(**dict(txn_data))
+        except ValidationError as exc:
+            raise LedgerValidationError(str(exc)) from exc
     raise LedgerValidationError("txn_data must be a TransactionCreate or mapping")
 
 
@@ -197,7 +210,10 @@ def _coerce_line(line: JournalLineInput | Mapping[str, Any]) -> JournalLineInput
     if isinstance(line, JournalLineInput):
         return line
     if isinstance(line, Mapping):
-        return JournalLineInput(**dict(line))
+        try:
+            return JournalLineInput(**dict(line))
+        except ValidationError as exc:
+            raise LedgerValidationError(str(exc)) from exc
     raise LedgerValidationError("Each journal line must be a JournalLineInput or mapping")
 
 

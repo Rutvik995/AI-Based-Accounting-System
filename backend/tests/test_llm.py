@@ -434,7 +434,9 @@ def test_classifier_and_extractor_agents_with_mocked_groq(
 
 
 @pytest.mark.skipif(
-    not settings.GROQ_API_KEY or not settings.GROQ_VISION_MODEL,
+    not settings.GROQ_API_KEY
+    or settings.GROQ_API_KEY == "your_groq_api_key_here"
+    or not settings.GROQ_VISION_MODEL,
     reason="GROQ_API_KEY and GROQ_VISION_MODEL must be set for live Groq integration test",
 )
 def test_live_groq_invoice_extraction(tmp_path: Path) -> None:

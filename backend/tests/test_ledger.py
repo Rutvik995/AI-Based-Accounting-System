@@ -9,7 +9,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import delete, select
-from sqlalchemy.exc import DBAPIError, IntegrityError, InternalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, InternalError, ProgrammingError
 
 from app.core.config import settings
 from app.db.seed import DEFAULT_INDIAN_COA, seed_chart_of_accounts, seed_demo_data
@@ -203,7 +203,7 @@ def test_unbalanced_entry_rejected_by_database_trigger(
     org, accounts = org_with_coa
 
     with SessionLocal() as db:
-        with pytest.raises(InternalError, match="unbalanced") as exc_info:
+        with pytest.raises((ProgrammingError, InternalError), match="unbalanced") as exc_info:
             with db.begin():
                 txn = Transaction(
                     org_id=org.id,

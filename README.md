@@ -1,6 +1,6 @@
 # AI Accounting Assistant
 
-MSc Data Science research project: an agentic AI pipeline that classifies uploaded financial documents (invoices, receipts, cheques, bank statements, expense lists), extracts structured fields, cross-checks them with OCR and deterministic validators, maps them to double-entry journal records, and routes low-confidence items for human review.
+An agentic AI pipeline that classifies uploaded financial documents (invoices, receipts, cheques, bank statements, expense lists, CSV/XLSX spreadsheets), extracts structured fields, cross-checks them with OCR and deterministic validators, maps them to double-entry journal records, and routes low-confidence items for human review.
 
 ## Prerequisites (Windows)
 

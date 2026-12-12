@@ -1,4 +1,4 @@
-# Project: AI Accounting Assistant (MSc Data Science research project)
+# Project: AI Accounting Assistant
 
 ## Goal
 Users upload images/PDFs of bills, invoices, receipts, cheques, bank statements, or lists of income/expenses. An agentic AI pipeline identifies the document type, extracts fields, validates them, decides the accounting treatment, and creates a double-entry ledger record. Low-confidence results go to a human review screen; corrections improve future results. Every pipeline run is traced so it can be evaluated for a research paper.

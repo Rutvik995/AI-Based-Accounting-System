@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     STORAGE_DIR: Path = Path("./storage")
     MAX_IMAGE_SIDE: int = Field(default=1600, gt=0)
 
+    JWT_SECRET_KEY: str = "dev-insecure-jwt-secret-change-in-env"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_EXPIRE_MINUTES: int = Field(default=1440, gt=0)
+
 
 @lru_cache
 def get_settings() -> Settings:

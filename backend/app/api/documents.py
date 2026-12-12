@@ -1,26 +1,71 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 import uuid
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Body,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.agents.graph import run_pipeline
 from app.core.config import settings
+from app.core.security import get_current_user
 from app.db.session import get_db
-from app.models.entities import Document, Organization, User
-from app.models.enums import DocStatus
-from app.schemas.documents import DocumentUploadResponse
+from app.models.entities import (
+    Account,
+    AgentEvent,
+    Correction,
+    Document,
+    Extraction,
+    JournalEntry,
+    JournalLine,
+    Transaction,
+    User,
+)
+from app.models.enums import DocStatus, TxnDirection, TxnStatus
+from app.schemas.documents import (
+    DocumentApproveRequest,
+    DocumentApproveResponse,
+    DocumentDetailResponse,
+    DocumentJournalLineOut,
+    DocumentMappingOut,
+    DocumentProcessResponse,
+    DocumentRejectRequest,
+    DocumentRejectResponse,
+    DocumentSummary,
+    DocumentUploadResponse,
+    ExtractionDetailOut,
+    ProcessDocumentRequest,
+    TraceEventOut,
+)
+from app.services.ledger import LedgerValidationError, post_transaction
+from app.services.memory import add_example_from_transaction
 from app.services.preprocess import (
     PreprocessingError,
     batch_pages_for_llm,
     preprocess_document,
 )
+from app.validators.types import parse_date_value
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -33,27 +78,23 @@ ALLOWED_CONTENT_TYPES = {
     "image/jpeg",
     "image/jpg",
     "application/pdf",
-    "application/octet-stream",  # allow sniffed magic bytes when client sends generic binary type
+    "application/octet-stream",
 }
 
 
-def _resolve_org_id(
+def _resolve_authenticated_org_id(
+    current_user: User,
     form_org_id: uuid.UUID | None,
     query_org_id: uuid.UUID | None,
     header_org_id: uuid.UUID | None,
 ) -> uuid.UUID:
-    provided = {val for val in (form_org_id, query_org_id, header_org_id) if val is not None}
-    if not provided:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="org_id is required (via form field, query parameter, or X-Org-Id header)",
-        )
-    if len(provided) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Conflicting org_id values provided",
-        )
-    return next(iter(provided))
+    for candidate in (form_org_id, query_org_id, header_org_id):
+        if candidate is not None and candidate != current_user.org_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-organization access is forbidden.",
+            )
+    return current_user.org_id
 
 
 def _detect_file_type(data: bytes, filename: str | None, content_type: str | None) -> tuple[str, str]:
@@ -131,7 +172,7 @@ def _collect_existing_pages(doc: Document) -> tuple[list[Path], list[Path]]:
     return normal_pages, ocr_pages
 
 
-def _build_response(
+def _build_upload_response(
     doc: Document,
     *,
     duplicate: bool,
@@ -158,6 +199,43 @@ def _build_response(
     )
 
 
+def _get_org_document(db: Session, document_id: uuid.UUID, org_id: uuid.UUID) -> Document:
+    doc = db.scalar(
+        select(Document).where(Document.id == document_id, Document.org_id == org_id)
+    )
+    if doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document {document_id} not found.",
+        )
+    return doc
+
+
+def _collect_field_diffs(
+    old_fields: dict[str, Any],
+    edits: dict[str, Any],
+    prefix: str = "",
+) -> tuple[dict[str, Any], list[tuple[str, Any, Any]]]:
+    """Deep-merge edited_fields into old_fields and collect (field_path, old, new) diffs."""
+    merged = json.loads(json.dumps(old_fields, default=str))
+    diffs: list[tuple[str, Any, Any]] = []
+    safe_edits = json.loads(json.dumps(edits, default=str))
+
+    for key, new_val in safe_edits.items():
+        path = f"{prefix}.{key}" if prefix else key
+        old_val = merged.get(key)
+        if isinstance(new_val, dict) and isinstance(old_val, dict):
+            sub_merged, sub_diffs = _collect_field_diffs(old_val, new_val, prefix=path)
+            merged[key] = sub_merged
+            diffs.extend(sub_diffs)
+        else:
+            if old_val != new_val:
+                diffs.append((path, old_val, new_val))
+            merged[key] = new_val
+
+    return merged, diffs
+
+
 @router.post(
     "",
     response_model=DocumentUploadResponse,
@@ -168,29 +246,14 @@ async def upload_document(
     form_org_id: uuid.UUID | None = Form(default=None, alias="org_id"),
     query_org_id: uuid.UUID | None = Query(default=None, alias="org_id"),
     header_org_id: uuid.UUID | None = Header(default=None, alias="X-Org-Id"),
-    uploaded_by: uuid.UUID | None = Form(default=None),
     include_ocr_variant: bool = Form(default=False),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> JSONResponse | DocumentUploadResponse:
     """Upload a PNG/JPG/PDF document, deduplicate per org, store, and preprocess."""
-    org_id = _resolve_org_id(form_org_id, query_org_id, header_org_id)
-
-    org = db.scalar(select(Organization).where(Organization.id == org_id))
-    if org is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Organization {org_id} not found.",
-        )
-
-    if uploaded_by is not None:
-        uploader = db.scalar(
-            select(User).where(User.id == uploaded_by, User.org_id == org_id)
-        )
-        if uploader is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"User {uploaded_by} does not belong to organization {org_id}.",
-            )
+    org_id = _resolve_authenticated_org_id(
+        current_user, form_org_id, query_org_id, header_org_id
+    )
 
     raw_bytes, sha256 = await _read_upload_with_limit(file)
     canonical_mime, canonical_ext = _detect_file_type(
@@ -202,7 +265,7 @@ async def upload_document(
     )
     if existing is not None:
         page_paths, ocr_paths = _collect_existing_pages(existing)
-        payload = _build_response(
+        payload = _build_upload_response(
             existing,
             duplicate=True,
             page_paths=page_paths,
@@ -228,7 +291,7 @@ async def upload_document(
 
         doc = Document(
             org_id=org_id,
-            uploaded_by=uploaded_by,
+            uploaded_by=current_user.id,
             file_path=str(original_path),
             original_filename=safe_filename,
             mime_type=canonical_mime,
@@ -251,9 +314,392 @@ async def upload_document(
         shutil.rmtree(doc_dir, ignore_errors=True)
         raise
 
-    return _build_response(
+    return _build_upload_response(
         doc,
         duplicate=False,
         page_paths=preprocess_result.page_paths,
         ocr_paths=preprocess_result.ocr_page_paths,
+    )
+
+
+@router.post(
+    "/{document_id}/process",
+    response_model=DocumentProcessResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def process_document(
+    document_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    body: ProcessDocumentRequest | None = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentProcessResponse:
+    """Queue the LangGraph accounting pipeline as a background task."""
+    doc = _get_org_document(db, document_id, current_user.org_id)
+    if doc.status == DocStatus.APPROVED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document is already approved.",
+        )
+
+    doc.status = DocStatus.PROCESSING
+    db.commit()
+
+    cfg = (body or ProcessDocumentRequest()).model_dump()
+    background_tasks.add_task(run_pipeline, doc.id, cfg)
+
+    return DocumentProcessResponse(
+        document_id=doc.id,
+        status=doc.status,
+        message="Pipeline queued in background.",
+    )
+
+
+@router.get("", response_model=list[DocumentSummary])
+def list_documents(
+    status_filter: DocStatus | None = Query(default=None, alias="status"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[DocumentSummary]:
+    """List documents for the authenticated user's organization."""
+    stmt = select(Document).where(Document.org_id == current_user.org_id)
+    if status_filter is not None:
+        stmt = stmt.where(Document.status == status_filter)
+    stmt = stmt.order_by(Document.created_at.desc())
+    docs = db.scalars(stmt).all()
+    return [DocumentSummary.model_validate(d) for d in docs]
+
+
+@router.get("/{document_id}", response_model=DocumentDetailResponse)
+def get_document_detail(
+    document_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentDetailResponse:
+    """Return document metadata, latest extraction, validation results, mapping, and trace."""
+    doc = _get_org_document(db, document_id, current_user.org_id)
+
+    latest_ext = db.scalar(
+        select(Extraction)
+        .where(Extraction.document_id == doc.id)
+        .order_by(Extraction.version.desc())
+    )
+    events = db.scalars(
+        select(AgentEvent)
+        .where(AgentEvent.document_id == doc.id)
+        .order_by(AgentEvent.id.asc())
+    ).all()
+
+    txn = db.scalar(
+        select(Transaction)
+        .where(Transaction.document_id == doc.id, Transaction.org_id == current_user.org_id)
+        .order_by(Transaction.created_at.desc())
+    )
+
+    mapping_out: DocumentMappingOut | None = None
+    map_event = next((e for e in reversed(events) if e.node == "map"), None)
+    if txn is not None:
+        entry = db.scalar(
+            select(JournalEntry).where(
+                JournalEntry.transaction_id == txn.id,
+                JournalEntry.org_id == current_user.org_id,
+            )
+        )
+        lines_out: list[DocumentJournalLineOut] = []
+        if entry is not None:
+            line_rows = db.execute(
+                select(JournalLine, Account)
+                .join(Account, JournalLine.account_id == Account.id)
+                .where(
+                    JournalLine.journal_entry_id == entry.id,
+                    Account.org_id == current_user.org_id,
+                )
+            ).all()
+            lines_out = [
+                DocumentJournalLineOut(
+                    account_id=acc.id,
+                    account_code=acc.code,
+                    account_name=acc.name,
+                    debit=jl.debit,
+                    credit=jl.credit,
+                )
+                for jl, acc in line_rows
+            ]
+        mapping_out = DocumentMappingOut(
+            transaction_id=txn.id,
+            transaction_status=txn.status,
+            direction=txn.direction,
+            category=txn.category,
+            amount=txn.amount,
+            counterparty=txn.counterparty,
+            txn_date=txn.txn_date,
+            reason=entry.memo if entry else txn.description,
+            lines=lines_out,
+        )
+    elif map_event is not None and map_event.output_summary:
+        mapping_out = DocumentMappingOut(
+            direction=map_event.output_summary.get("direction"),
+            category=map_event.output_summary.get("category"),
+            reason=map_event.error,
+        )
+
+    validation_list = list(latest_ext.validation_results or []) if latest_ext else []
+
+    return DocumentDetailResponse(
+        id=doc.id,
+        org_id=doc.org_id,
+        uploaded_by=doc.uploaded_by,
+        file_path=doc.file_path,
+        original_filename=doc.original_filename,
+        mime_type=doc.mime_type,
+        sha256=doc.sha256,
+        page_count=doc.page_count,
+        doc_type=doc.doc_type,
+        doc_type_confidence=doc.doc_type_confidence,
+        status=doc.status,
+        created_at=doc.created_at,
+        extraction=ExtractionDetailOut.model_validate(latest_ext) if latest_ext else None,
+        validation_results=validation_list,
+        mapping=mapping_out,
+        trace_events=[TraceEventOut.model_validate(ev) for ev in events],
+    )
+
+
+@router.post("/{document_id}/approve", response_model=DocumentApproveResponse)
+def approve_document(
+    document_id: uuid.UUID,
+    body: DocumentApproveRequest | None = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentApproveResponse:
+    """Approve a document with optional edited fields/lines, record corrections, post, and learn."""
+    payload = body or DocumentApproveRequest()
+    doc = _get_org_document(db, document_id, current_user.org_id)
+
+    if doc.status == DocStatus.APPROVED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document is already approved.",
+        )
+    if doc.status == DocStatus.REJECTED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Rejected document cannot be approved.",
+        )
+
+    latest_ext = db.scalar(
+        select(Extraction)
+        .where(Extraction.document_id == doc.id)
+        .order_by(Extraction.version.desc())
+    )
+
+    corrections_saved = 0
+    fields: dict[str, Any] = dict(latest_ext.fields or {}) if latest_ext else {}
+    if payload.edited_fields:
+        if latest_ext is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot edit extracted fields because no extraction exists for this document.",
+            )
+        merged_fields, diffs = _collect_field_diffs(fields, payload.edited_fields)
+        for field_path, orig_val, new_val in diffs:
+            db.add(
+                Correction(
+                    org_id=current_user.org_id,
+                    extraction_id=latest_ext.id,
+                    field_path=field_path,
+                    original_value=orig_val,
+                    corrected_value=new_val,
+                    corrected_by=current_user.id,
+                )
+            )
+            corrections_saved += 1
+        latest_ext.fields = merged_fields
+        fields = merged_fields
+
+    draft_txn = db.scalar(
+        select(Transaction)
+        .where(
+            Transaction.document_id == doc.id,
+            Transaction.org_id == current_user.org_id,
+            Transaction.status == TxnStatus.DRAFT,
+        )
+        .order_by(Transaction.created_at.desc())
+    )
+
+    line_dicts: list[dict[str, Any]] = []
+    if payload.lines is not None:
+        line_dicts = [
+            {
+                "account_id": ln.account_id,
+                "debit": ln.debit,
+                "credit": ln.credit,
+            }
+            for ln in payload.lines
+        ]
+    elif draft_txn is not None:
+        draft_entry = db.scalar(
+            select(JournalEntry).where(
+                JournalEntry.transaction_id == draft_txn.id,
+                JournalEntry.org_id == current_user.org_id,
+            )
+        )
+        if draft_entry is not None:
+            draft_lines = db.scalars(
+                select(JournalLine).where(JournalLine.journal_entry_id == draft_entry.id)
+            ).all()
+            line_dicts = [
+                {
+                    "account_id": jl.account_id,
+                    "debit": jl.debit,
+                    "credit": jl.credit,
+                }
+                for jl in draft_lines
+            ]
+
+    if len(line_dicts) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least 2 balanced journal lines are required to approve this document.",
+        )
+
+    total_debits = sum((ln["debit"] for ln in line_dicts), Decimal("0.00"))
+    raw_amount = payload.amount
+    if raw_amount is None:
+        if fields.get("total_amount") is not None:
+            raw_amount = Decimal(str(fields["total_amount"]))
+        elif fields.get("amount_in_figures") is not None:
+            raw_amount = Decimal(str(fields["amount_in_figures"]))
+        elif draft_txn is not None:
+            raw_amount = draft_txn.amount
+        else:
+            raw_amount = total_debits
+
+    raw_date = (
+        payload.txn_date
+        or parse_date_value(fields.get("invoice_date") or fields.get("cheque_date"))
+        or (draft_txn.txn_date if draft_txn else date.today())
+    )
+    counterparty = (
+        payload.counterparty
+        or fields.get("vendor_name")
+        or fields.get("payee_name")
+        or (draft_txn.counterparty if draft_txn else None)
+    )
+    description = (
+        payload.description
+        or fields.get("description")
+        or (draft_txn.description if draft_txn else None)
+    )
+    direction = payload.direction or (
+        draft_txn.direction if draft_txn else TxnDirection.SENT
+    )
+    category = payload.category or (draft_txn.category if draft_txn else None)
+
+    try:
+        if draft_txn is not None:
+            db.execute(
+                delete(Transaction).where(
+                    Transaction.id == draft_txn.id,
+                    Transaction.org_id == current_user.org_id,
+                )
+            )
+            db.flush()
+
+        posted_txn = post_transaction(
+            current_user.org_id,
+            {
+                "document_id": doc.id,
+                "extraction_id": latest_ext.id if latest_ext else None,
+                "txn_date": raw_date,
+                "description": description,
+                "counterparty": counterparty,
+                "direction": direction,
+                "amount": raw_amount,
+                "currency": str(fields.get("currency") or "INR"),
+                "category": category,
+                "status": TxnStatus.POSTED,
+                "source": "reviewed",
+                "confidence": latest_ext.overall_confidence if latest_ext else None,
+                "created_by": current_user.id,
+                "approved_by": current_user.id,
+                "memo": payload.memo or description,
+            },
+            line_dicts,
+            db=db,
+        )
+
+        doc.status = DocStatus.APPROVED
+        mem_example = add_example_from_transaction(db, posted_txn)
+        db.add(
+            AgentEvent(
+                document_id=doc.id,
+                node="human_approve",
+                status="ok",
+                output_summary={
+                    "transaction_id": str(posted_txn.id),
+                    "corrections_saved": corrections_saved,
+                    "memory_example_id": str(mem_example.id),
+                },
+            )
+        )
+        db.commit()
+    except LedgerValidationError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return DocumentApproveResponse(
+        document_id=doc.id,
+        status=doc.status,
+        transaction_id=posted_txn.id,
+        corrections_saved=corrections_saved,
+        memory_example_id=mem_example.id,
+    )
+
+
+@router.post("/{document_id}/reject", response_model=DocumentRejectResponse)
+def reject_document(
+    document_id: uuid.UUID,
+    body: DocumentRejectRequest | None = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentRejectResponse:
+    """Reject a document and void any associated draft transaction."""
+    doc = _get_org_document(db, document_id, current_user.org_id)
+    if doc.status == DocStatus.APPROVED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approved document cannot be rejected.",
+        )
+
+    reason = body.reason if body else None
+    doc.status = DocStatus.REJECTED
+
+    draft_txns = db.scalars(
+        select(Transaction).where(
+            Transaction.document_id == doc.id,
+            Transaction.org_id == current_user.org_id,
+            Transaction.status == TxnStatus.DRAFT,
+        )
+    ).all()
+    for draft in draft_txns:
+        draft.status = TxnStatus.VOID
+
+    db.add(
+        AgentEvent(
+            document_id=doc.id,
+            node="human_reject",
+            status="ok",
+            output_summary={"reason": reason},
+        )
+    )
+    db.commit()
+
+    return DocumentRejectResponse(
+        document_id=doc.id,
+        status=doc.status,
+        reason=reason,
     )

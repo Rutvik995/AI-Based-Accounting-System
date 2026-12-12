@@ -18,9 +18,10 @@ from datetime import datetime, timezone
 
 from app.api.documents import MAX_UPLOAD_BYTES, _detect_file_type
 from app.core.config import settings
+from app.core.security import create_access_token, get_current_user, hash_password
 from app.db.session import SessionLocal, get_db
 from app.main import app
-from app.models.entities import Document, Organization
+from app.models.entities import Document, Organization, User
 from app.models.enums import DocStatus, DocType
 from app.services.preprocess import (
     _estimate_skew_angle,
@@ -212,7 +213,14 @@ def test_upload_endpoint_fake_db_stores_dedupes_and_returns_pages(
             pass
 
     fake_db = FakeSession()
+    fake_user = User(
+        id=uuid.uuid4(),
+        org_id=org_id,
+        email="fake@example.com",
+        password_hash="x",
+    )
     app.dependency_overrides[get_db] = lambda: fake_db
+    app.dependency_overrides[get_current_user] = lambda: fake_user
     try:
         client = TestClient(app)
         img = _make_synthetic_invoice_image(width=800, height=500)
@@ -265,20 +273,34 @@ def temp_orgs(db_migrated: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             org_b = Organization(name=f"Upload Org B {uuid.uuid4()}")
             db.add_all([org_a, org_b])
             db.flush()
-            org_a_id = org_a.id
-            org_b_id = org_b.id
+            user_a = User(
+                org_id=org_a.id,
+                email=f"u_a_{uuid.uuid4().hex[:8]}@example.com",
+                password_hash=hash_password("pw"),
+            )
+            user_b = User(
+                org_id=org_b.id,
+                email=f"u_b_{uuid.uuid4().hex[:8]}@example.com",
+                password_hash=hash_password("pw"),
+            )
+            db.add_all([user_a, user_b])
+            db.flush()
+            org_a_id, org_b_id = org_a.id, org_b.id
+            tok_a = create_access_token(user_id=user_a.id, org_id=org_a.id, email=user_a.email)
+            tok_b = create_access_token(user_id=user_b.id, org_id=org_b.id, email=user_b.email)
 
     try:
-        yield org_a_id, org_b_id
+        yield org_a_id, org_b_id, tok_a, tok_b
     finally:
         with SessionLocal() as db:
             with db.begin():
                 db.execute(delete(Document).where(Document.org_id.in_([org_a_id, org_b_id])))
+                db.execute(delete(User).where(User.org_id.in_([org_a_id, org_b_id])))
                 db.execute(delete(Organization).where(Organization.id.in_([org_a_id, org_b_id])))
 
 
-def test_upload_image_dedupe_and_org_isolation(temp_orgs: tuple[uuid.UUID, uuid.UUID]) -> None:
-    org_a_id, org_b_id = temp_orgs
+def test_upload_image_dedupe_and_org_isolation(temp_orgs) -> None:
+    org_a_id, org_b_id, tok_a, tok_b = temp_orgs
     client = TestClient(app)
 
     img = _make_synthetic_invoice_image(width=600, height=400)
@@ -289,7 +311,8 @@ def test_upload_image_dedupe_and_org_isolation(temp_orgs: tuple[uuid.UUID, uuid.
     # 1. Initial upload to Org A
     resp1 = client.post(
         "/documents",
-        data={"org_id": str(org_a_id), "include_ocr_variant": "true"},
+        headers={"Authorization": f"Bearer {tok_a}"},
+        data={"include_ocr_variant": "true"},
         files={"file": ("sample_bill.png", png_bytes, "image/png")},
     )
     assert resp1.status_code == 201
@@ -307,7 +330,7 @@ def test_upload_image_dedupe_and_org_isolation(temp_orgs: tuple[uuid.UUID, uuid.
     # 2. Duplicate upload to Org A returns existing document
     resp2 = client.post(
         "/documents",
-        data={"org_id": str(org_a_id)},
+        headers={"Authorization": f"Bearer {tok_a}"},
         files={"file": ("sample_bill_copy.png", png_bytes, "image/png")},
     )
     assert resp2.status_code == 200
@@ -319,7 +342,7 @@ def test_upload_image_dedupe_and_org_isolation(temp_orgs: tuple[uuid.UUID, uuid.
     # 3. Same file uploaded to Org B is NOT treated as duplicate
     resp3 = client.post(
         "/documents",
-        data={"org_id": str(org_b_id)},
+        headers={"Authorization": f"Bearer {tok_b}"},
         files={"file": ("sample_bill.png", png_bytes, "image/png")},
     )
     assert resp3.status_code == 201
@@ -334,14 +357,15 @@ def test_upload_image_dedupe_and_org_isolation(temp_orgs: tuple[uuid.UUID, uuid.
         assert len(docs_b) == 1
 
 
-def test_upload_pdf_and_limits(temp_orgs: tuple[uuid.UUID, uuid.UUID]) -> None:
-    org_a_id, _ = temp_orgs
+def test_upload_pdf_and_limits(temp_orgs) -> None:
+    _, _, tok_a, _ = temp_orgs
     client = TestClient(app)
+    headers = {"Authorization": f"Bearer {tok_a}"}
 
     pdf_bytes = _make_synthetic_pdf_bytes(4)
     resp = client.post(
         "/documents",
-        data={"org_id": str(org_a_id)},
+        headers=headers,
         files={"file": ("four_page_statement.pdf", pdf_bytes, "application/pdf")},
     )
     assert resp.status_code == 201
@@ -354,7 +378,7 @@ def test_upload_pdf_and_limits(temp_orgs: tuple[uuid.UUID, uuid.UUID]) -> None:
     # Reject unsupported file type
     bad_type = client.post(
         "/documents",
-        data={"org_id": str(org_a_id)},
+        headers=headers,
         files={"file": ("notes.txt", b"hello", "text/plain")},
     )
     assert bad_type.status_code == 415
@@ -363,7 +387,7 @@ def test_upload_pdf_and_limits(temp_orgs: tuple[uuid.UUID, uuid.UUID]) -> None:
     oversized = b"%PDF-" + (b"0" * (MAX_UPLOAD_BYTES + 10))
     too_large = client.post(
         "/documents",
-        data={"org_id": str(org_a_id)},
+        headers=headers,
         files={"file": ("huge.pdf", oversized, "application/pdf")},
     )
     assert too_large.status_code == 413

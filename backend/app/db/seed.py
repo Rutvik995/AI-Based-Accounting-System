@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import hashlib
-import secrets
 import uuid
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.security import hash_password
 from app.db.session import SessionLocal
 from app.models.entities import Account, Organization, User
 from app.models.enums import AccountType
@@ -45,12 +44,6 @@ class SeedResult:
     accounts_by_name: dict[str, Account]
 
 
-def _hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
-    return f"pbkdf2_sha256${salt}${dk.hex()}"
-
-
 def seed_chart_of_accounts(db: Session, org_id: uuid.UUID) -> dict[str, Account]:
     """Ensure the default Indian chart of accounts exists for an organization."""
     existing = db.scalars(select(Account).where(Account.org_id == org_id)).all()
@@ -85,7 +78,7 @@ def seed_demo_data(db: Session) -> SeedResult:
         user = User(
             org_id=org.id,
             email=DEMO_USER_EMAIL,
-            password_hash=_hash_password("demo-password-change-me"),
+            password_hash=hash_password("demo-password-change-me"),
             name=DEMO_USER_NAME,
         )
         db.add(user)

@@ -206,3 +206,50 @@ def validate_gstin(
         )
 
     return make_result(check_name, True, f"Valid GSTIN {code}")
+
+
+def validate_running_balance(
+    rows: list[Any] | tuple[Any, ...],
+    *,
+    tolerance: Decimal = DEFAULT_TOLERANCE,
+) -> ValidationResult:
+    """Verify consecutive bank statement rows satisfy prev_balance + credit - debit == balance."""
+    if not rows:
+        return make_result("running_balance", False, "No statement rows provided")
+
+    mismatches: list[str] = []
+    comparisons = 0
+    prev_balance: Decimal | None = None
+
+    for idx, row in enumerate(rows):
+        debit = to_decimal(_extract_field(row, "debit")) or Decimal("0.00")
+        credit = to_decimal(_extract_field(row, "credit")) or Decimal("0.00")
+        balance = to_decimal(_extract_field(row, "balance"))
+
+        if debit > Decimal("0.00") and credit > Decimal("0.00"):
+            mismatches.append(f"row {idx}: both debit ({debit}) and credit ({credit}) > 0")
+
+        if prev_balance is not None and balance is not None:
+            comparisons += 1
+            expected = prev_balance + credit - debit
+            if abs(expected - balance) > tolerance:
+                mismatches.append(
+                    f"row {idx}: balance {balance} != expected {expected}"
+                )
+
+        if balance is not None:
+            prev_balance = balance
+
+    if mismatches:
+        return make_result("running_balance", False, "; ".join(mismatches))
+    if comparisons == 0:
+        return make_result(
+            "running_balance",
+            True,
+            "Fewer than 2 rows contain balance snapshots; no inconsistency found",
+        )
+    return make_result(
+        "running_balance",
+        True,
+        f"Running balance consistent across {comparisons} transition(s)",
+    )

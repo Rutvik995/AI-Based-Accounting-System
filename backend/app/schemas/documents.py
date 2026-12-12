@@ -45,6 +45,7 @@ class ProcessDocumentRequest(BaseModel):
     use_validators: bool = True
     use_memory: bool = True
     use_confidence_gate: bool = True
+    cheque_direction: TxnDirection | None = None
 
 
 class DocumentProcessResponse(BaseModel):
@@ -123,6 +124,21 @@ class DocumentMappingOut(BaseModel):
     lines: list[DocumentJournalLineOut] = Field(default_factory=list)
 
 
+class DocumentRowOut(BaseModel):
+    transaction_id: uuid.UUID
+    row_index: int
+    txn_date: date
+    description: str | None = None
+    counterparty: str | None = None
+    direction: TxnDirection
+    amount: Decimal
+    category: str | None = None
+    status: TxnStatus
+    is_duplicate: bool = False
+    duplicate_detail: str | None = None
+    lines: list[DocumentJournalLineOut] = Field(default_factory=list)
+
+
 class DocumentDetailResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -139,9 +155,11 @@ class DocumentDetailResponse(BaseModel):
     overall_confidence: Decimal | None = None
     status: DocStatus
     created_at: datetime
+    cheque_direction: TxnDirection | None = None
     extraction: ExtractionDetailOut | None = None
     validation_results: list[dict[str, Any]] = Field(default_factory=list)
     mapping: DocumentMappingOut | None = None
+    rows: list[DocumentRowOut] = Field(default_factory=list)
     trace_events: list[TraceEventOut] = Field(default_factory=list)
 
 

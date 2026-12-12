@@ -217,26 +217,33 @@ def map_extraction_to_entry(
     embedder: EmbeddingService | None = None,
     k: int = 5,
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    direction_override: TxnDirection | None = None,
+    fields_override: dict[str, Any] | None = None,
+    cache_suffix: str = "",
+    record_event: bool = True,
 ) -> MappingResult:
     """Map extracted fields to a balanced double-entry using COA + pgvector memory + Groq TEXT model."""
     org_id = document.org_id
-    fields: dict[str, Any] = dict(extraction.fields or {})
+    fields: dict[str, Any] = dict(
+        fields_override if fields_override is not None else (extraction.fields or {})
+    )
     amount, tax = _extract_amount_and_tax(fields)
     if amount <= ZERO:
         document.status = DocStatus.NEEDS_REVIEW
         reason = f"Cannot map extraction {extraction.id}: missing or non-positive amount ({amount})"
-        db.add(
-            AgentEvent(
-                document_id=document.id,
-                node="map",
-                status="error",
-                input_summary={"extraction_id": str(extraction.id)},
-                error=reason,
+        if record_event:
+            db.add(
+                AgentEvent(
+                    document_id=document.id,
+                    node="map",
+                    status="error",
+                    input_summary={"extraction_id": str(extraction.id)},
+                    error=reason,
+                )
             )
-        )
-        db.flush()
+            db.flush()
         return MappingResult(
-            direction=TxnDirection.SENT,
+            direction=direction_override or TxnDirection.SENT,
             category="Miscellaneous Expense",
             lines=[],
             reason=reason,
@@ -252,7 +259,19 @@ def map_extraction_to_entry(
     accounts_by_name = {acc.name: acc for acc in org_accounts}
 
     counterparty, description = _extract_counterparty_and_description(fields)
-    hint_direction = "received" if fields.get("rows") and fields["rows"][0].get("direction") == "received" else ""
+    hint_direction = (
+        direction_override.value
+        if direction_override is not None
+        else (
+            str(fields.get("direction"))
+            if fields.get("direction")
+            else (
+                "received"
+                if fields.get("rows") and fields["rows"][0].get("direction") == "received"
+                else ""
+            )
+        )
+    )
     query_text = build_memory_text(
         counterparty=counterparty,
         description=description,
@@ -302,7 +321,7 @@ def map_extraction_to_entry(
                 prompt=attempt_prompt,
                 prompt_version=attempt_version,
                 schema=MappingDecision,
-                file_sha256=f"map:{document.sha256}:{extraction.version}",
+                file_sha256=f"map:{document.sha256}:{extraction.version}{cache_suffix}",
                 image_paths=None,  # forces GROQ_TEXT_MODEL
             )
         except LLMValidationError as exc:
@@ -324,31 +343,34 @@ def map_extraction_to_entry(
         )
         if not missing_codes:
             decision = llm_res.parsed
+            if direction_override is not None:
+                decision = decision.model_copy(update={"direction": direction_override})
             break
         last_error = ", ".join(missing_codes)
 
     if decision is None:
         document.status = DocStatus.NEEDS_REVIEW
         reason = f"Mapping failed validation after retry ({last_error}); flagged for human review."
-        db.add(
-            AgentEvent(
-                document_id=document.id,
-                node="map",
-                status="error",
-                input_summary={
-                    "extraction_id": str(extraction.id),
-                    "examples_retrieved": len(similar_examples),
-                },
-                output_summary={"retried": retried},
-                tokens_in=total_tokens_in,
-                tokens_out=total_tokens_out,
-                duration_ms=total_latency_ms,
-                error=reason,
+        if record_event:
+            db.add(
+                AgentEvent(
+                    document_id=document.id,
+                    node="map",
+                    status="error",
+                    input_summary={
+                        "extraction_id": str(extraction.id),
+                        "examples_retrieved": len(similar_examples),
+                    },
+                    output_summary={"retried": retried},
+                    tokens_in=total_tokens_in,
+                    tokens_out=total_tokens_out,
+                    duration_ms=total_latency_ms,
+                    error=reason,
+                )
             )
-        )
-        db.flush()
+            db.flush()
         return MappingResult(
-            direction=TxnDirection.SENT,
+            direction=direction_override or TxnDirection.SENT,
             category="Miscellaneous Expense",
             lines=[],
             reason=reason,
@@ -371,19 +393,20 @@ def map_extraction_to_entry(
     except LedgerValidationError as exc:
         document.status = DocStatus.NEEDS_REVIEW
         reason = f"Failed to build balanced lines: {exc}"
-        db.add(
-            AgentEvent(
-                document_id=document.id,
-                node="map",
-                status="error",
-                input_summary={"extraction_id": str(extraction.id)},
-                tokens_in=total_tokens_in,
-                tokens_out=total_tokens_out,
-                duration_ms=total_latency_ms,
-                error=reason,
+        if record_event:
+            db.add(
+                AgentEvent(
+                    document_id=document.id,
+                    node="map",
+                    status="error",
+                    input_summary={"extraction_id": str(extraction.id)},
+                    tokens_in=total_tokens_in,
+                    tokens_out=total_tokens_out,
+                    duration_ms=total_latency_ms,
+                    error=reason,
+                )
             )
-        )
-        db.flush()
+            db.flush()
         return MappingResult(
             direction=decision.direction,
             category=decision.category,
@@ -406,29 +429,30 @@ def map_extraction_to_entry(
                 f"similarity={strong_match.similarity:.2f})."
             ).strip()
 
-    db.add(
-        AgentEvent(
-            document_id=document.id,
-            node="map",
-            status="retry" if retried else "ok",
-            input_summary={
-                "extraction_id": str(extraction.id),
-                "examples_retrieved": len(similar_examples),
-                "strong_match_id": str(strong_match.example.id) if strong_match else None,
-            },
-            output_summary={
-                "direction": decision.direction.value,
-                "category": decision.category,
-                "primary_account_code": decision.primary_account_code,
-                "payment_account_code": decision.payment_account_code,
-                "retried": retried,
-            },
-            tokens_in=total_tokens_in,
-            tokens_out=total_tokens_out,
-            duration_ms=total_latency_ms,
+    if record_event:
+        db.add(
+            AgentEvent(
+                document_id=document.id,
+                node="map",
+                status="retry" if retried else "ok",
+                input_summary={
+                    "extraction_id": str(extraction.id),
+                    "examples_retrieved": len(similar_examples),
+                    "strong_match_id": str(strong_match.example.id) if strong_match else None,
+                },
+                output_summary={
+                    "direction": decision.direction.value,
+                    "category": decision.category,
+                    "primary_account_code": decision.primary_account_code,
+                    "payment_account_code": decision.payment_account_code,
+                    "retried": retried,
+                },
+                tokens_in=total_tokens_in,
+                tokens_out=total_tokens_out,
+                duration_ms=total_latency_ms,
+            )
         )
-    )
-    db.flush()
+        db.flush()
 
     return MappingResult(
         direction=decision.direction,
@@ -444,3 +468,128 @@ def map_extraction_to_entry(
         tokens_out=total_tokens_out,
         latency_ms=total_latency_ms,
     )
+
+
+def map_rows_to_entries(
+    db: Session,
+    document: Document,
+    extraction: Extraction,
+    *,
+    llm: GroqLLMService | None = None,
+    embedder: EmbeddingService | None = None,
+    k: int = 5,
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Map each row of a bank_statement or expense_list extraction to balanced journal lines."""
+    fields = dict(extraction.fields or {})
+    rows = list(fields.get("rows") or [])
+    if not rows:
+        return []
+
+    org_accounts = db.scalars(
+        select(Account)
+        .where(Account.org_id == document.org_id, Account.is_active.is_(True))
+    ).all()
+    by_name = {acc.name: acc for acc in org_accounts}
+
+    mapped_rows: list[dict[str, Any]] = []
+    total_tokens_in = 0
+    total_tokens_out = 0
+    total_latency_ms = 0
+
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        amt = _to_decimal_or_zero(row.get("amount"))
+        row_dir = TxnDirection.SENT
+        if amt > ZERO:
+            raw_dir = str(row.get("direction") or "sent").strip().lower()
+            row_dir = TxnDirection.RECEIVED if raw_dir == "received" else TxnDirection.SENT
+        else:
+            deb = _to_decimal_or_zero(row.get("debit"))
+            cred = _to_decimal_or_zero(row.get("credit"))
+            if deb > ZERO:
+                amt = deb
+                row_dir = TxnDirection.SENT
+            elif cred > ZERO:
+                amt = cred
+                row_dir = TxnDirection.RECEIVED
+
+        if amt <= ZERO:
+            continue
+
+        row_fields = {
+            "date": row.get("date"),
+            "description": row.get("description"),
+            "counterparty": row.get("counterparty") or fields.get("account_holder"),
+            "amount": str(amt),
+            "direction": row_dir.value,
+        }
+        res = map_extraction_to_entry(
+            db,
+            document,
+            extraction,
+            llm=llm,
+            embedder=embedder,
+            k=k,
+            similarity_threshold=similarity_threshold,
+            direction_override=row_dir,
+            fields_override=row_fields,
+            cache_suffix=f":row_{idx}",
+            record_event=False,
+        )
+        total_tokens_in += res.tokens_in
+        total_tokens_out += res.tokens_out
+        total_latency_ms += res.latency_ms
+
+        lines_payload: list[dict[str, Any]] = []
+        if res.lines:
+            lines_payload = [ln.model_dump(mode="json") for ln in res.lines]
+        else:
+            # Deterministic fallback so human reviewer gets an editable balanced draft row
+            fallback_cat = (
+                "Other Income" if row_dir == TxnDirection.RECEIVED else "Miscellaneous Expense"
+            )
+            tmpl = default_entry(row_dir, fallback_cat, amt)
+            for item in tmpl:
+                acc = by_name.get(item.account_name or "")
+                if acc is not None:
+                    lines_payload.append(
+                        {
+                            "account_id": str(acc.id),
+                            "account_code": acc.code,
+                            "account_name": acc.name,
+                            "debit": str(item.debit),
+                            "credit": str(item.credit),
+                        }
+                    )
+
+        mapped_rows.append(
+            {
+                "row_index": idx,
+                "date": row.get("date"),
+                "description": row.get("description"),
+                "counterparty": row.get("counterparty"),
+                "amount": str(amt),
+                "direction": row_dir.value,
+                "category": res.category,
+                "reason": res.reason,
+                "needs_review": res.needs_review,
+                "lines": lines_payload,
+            }
+        )
+
+    db.add(
+        AgentEvent(
+            document_id=document.id,
+            node="map",
+            status="ok",
+            input_summary={"extraction_id": str(extraction.id), "rows_total": len(rows)},
+            output_summary={"rows_mapped": len(mapped_rows)},
+            tokens_in=total_tokens_in,
+            tokens_out=total_tokens_out,
+            duration_ms=total_latency_ms,
+        )
+    )
+    db.flush()
+    return mapped_rows

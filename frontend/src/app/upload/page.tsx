@@ -5,7 +5,7 @@ import { DragEvent, useEffect, useRef, useState } from "react";
 import { CheckCircle2, FileText, Loader2, UploadCloud, XCircle } from "lucide-react";
 
 import { AppShell } from "@/components/AppShell";
-import { api, ApiError, DocStatus, DocType } from "@/lib/api";
+import { api, ApiError, DocStatus, DocType, TxnDirection } from "@/lib/api";
 
 interface UploadItem {
   localId: string;
@@ -34,6 +34,7 @@ const STATUS_BADGE: Record<string, string> = {
 export default function UploadPage() {
   const [items, setItems] = useState<UploadItem[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [chequeDirection, setChequeDirection] = useState<TxnDirection | "">("");
   const inputRef = useRef<HTMLInputElement | null>(null);
   const pollingRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
@@ -90,7 +91,7 @@ export default function UploadPage() {
       ]);
 
       try {
-        const uploaded = await api.uploadDocument(file, true);
+        const uploaded = await api.uploadDocument(file, true, chequeDirection);
         updateItem(localId, {
           documentId: uploaded.id,
           status: uploaded.status,
@@ -100,7 +101,7 @@ export default function UploadPage() {
         });
 
         if (uploaded.status === "uploaded" || uploaded.status === "failed") {
-          const proc = await api.processDocument(uploaded.id);
+          const proc = await api.processDocument(uploaded.id, chequeDirection);
           updateItem(localId, { status: proc.status });
           startPolling(localId, uploaded.id);
         } else if (uploaded.status === "processing") {
@@ -127,8 +128,28 @@ export default function UploadPage() {
         <div>
           <h1 className="text-xl font-semibold text-slate-900">Upload Documents</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Upload bills, invoices, receipts, cheques, or bank statements (PNG, JPG, PDF, max 15 MB).
+            Upload bills, invoices, receipts, cheques, bank statements, or spreadsheets (PNG, JPG, PDF, CSV, XLSX, max 15 MB).
           </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-medium text-slate-800">
+              Cheque Type (if uploading a cheque)
+            </p>
+            <p className="text-xs text-slate-500">
+              Issued cheques are recorded as sent; deposited cheques as received. If left on Ask on review, cheques will pause for confirmation.
+            </p>
+          </div>
+          <select
+            value={chequeDirection}
+            onChange={(e) => setChequeDirection(e.target.value as TxnDirection | "")}
+            className="px-3 py-1.5 border border-slate-300 rounded-lg text-sm bg-white"
+          >
+            <option value="">Ask on review (unspecified)</option>
+            <option value="sent">Issued Cheque (sent)</option>
+            <option value="received">Deposited Cheque (received)</option>
+          </select>
         </div>
 
         <div
@@ -149,7 +170,7 @@ export default function UploadPage() {
             ref={inputRef}
             type="file"
             multiple
-            accept=".png,.jpg,.jpeg,.pdf"
+            accept=".png,.jpg,.jpeg,.pdf,.csv,.xlsx"
             className="hidden"
             onChange={(e) => {
               void handleFiles(e.target.files);
@@ -161,7 +182,7 @@ export default function UploadPage() {
             Drag and drop files here, or click to browse
           </p>
           <p className="text-xs text-slate-500 mt-1">
-            Supports multiple PNG, JPG, and PDF files
+            Supports multiple PNG, JPG, PDF, CSV, and XLSX files
           </p>
         </div>
 

@@ -2,6 +2,7 @@ from app.validators.accounting import (
     compute_gstin_check_digit,
     validate_date_valid,
     validate_gstin,
+    validate_running_balance,
     validate_tax_split,
     validate_totals,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "validate_duplicate",
     "validate_gstin",
     "validate_ocr_agreement",
+    "validate_running_balance",
     "validate_tax_split",
     "validate_totals",
 ]

@@ -15,11 +15,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.classifier import classify_document
-from app.agents.extractor import extract_document
+from app.agents.extractor import _next_extraction_version, extract_document
 from app.agents.mapper import (
     _extract_amount_and_tax,
     _extract_counterparty_and_description,
     map_extraction_to_entry,
+    map_rows_to_entries,
 )
 from app.core.config import settings
 from app.db.session import SessionLocal
@@ -31,6 +32,12 @@ from app.services.ledger import post_transaction
 from app.services.llm import GroqLLMService
 from app.services.ocr import OCRProvider, RapidOCRProvider
 from app.services.preprocess import preprocess_document
+from app.services.tabular import (
+    TABULAR_EXTENSIONS,
+    infer_column_mapping,
+    parse_tabular_rows,
+    read_tabular_dataframe,
+)
 from app.validators.runner import run_validators_for_extraction
 from app.validators.types import parse_date_value
 
@@ -55,6 +62,7 @@ class PipelineConfig(BaseModel):
     use_validators: bool = True
     use_memory: bool = True
     use_confidence_gate: bool = True
+    cheque_direction: TxnDirection | None = None
 
 
 @dataclass
@@ -66,6 +74,9 @@ class _RuntimeDeps:
     config: PipelineConfig
     today: date | None = None
     ocr_page_paths: list[str] = field(default_factory=list)
+    is_tabular: bool = False
+    cheque_direction: TxnDirection | None = None
+    cheque_force_review: bool = False
 
 
 def _get_runtime(config: RunnableConfig | None) -> _RuntimeDeps:
@@ -154,7 +165,40 @@ def _intake_check_node(state: PipelineState, config: RunnableConfig) -> dict[str
 
     try:
         doc.status = DocStatus.PROCESSING
+        if rt.config.cheque_direction is not None:
+            rt.cheque_direction = rt.config.cheque_direction
+        else:
+            upload_meta = rt.db.scalar(
+                select(AgentEvent)
+                .where(
+                    AgentEvent.document_id == doc.id,
+                    AgentEvent.node == "upload_metadata",
+                )
+                .order_by(AgentEvent.id.desc())
+            )
+            if upload_meta and upload_meta.input_summary:
+                raw_cd = upload_meta.input_summary.get("cheque_direction")
+                if raw_cd in ("sent", "received"):
+                    rt.cheque_direction = TxnDirection(raw_cd)
+
         src_path = Path(doc.file_path)
+        if src_path.suffix.lower() in TABULAR_EXTENSIONS:
+            rt.is_tabular = True
+            page_strs = [str(src_path)]
+            _record_node_event(
+                rt.db,
+                document_id=doc.id,
+                node="intake_check",
+                status="ok",
+                input_summary={"file_path": doc.file_path},
+                output_summary={"tabular": True, "page_count": 1},
+                duration_ms=_elapsed_ms(start),
+            )
+            return {
+                "org_id": str(doc.org_id),
+                "page_paths": page_strs,
+            }
+
         pages, ocr_pages = _discover_existing_pages(src_path)
         if not pages:
             prep = preprocess_document(
@@ -237,6 +281,9 @@ def _classify_node(state: PipelineState, config: RunnableConfig) -> dict[str, An
 def _route_after_intake(state: PipelineState) -> str:
     if state.get("errors") or not state.get("page_paths"):
         return "needs_review"
+    first = Path(state["page_paths"][0])
+    if first.suffix.lower() in TABULAR_EXTENSIONS:
+        return "extract"
     return "classify"
 
 
@@ -254,6 +301,59 @@ def _extract_node(state: PipelineState, config: RunnableConfig) -> dict[str, Any
     page_paths = [Path(p) for p in state["page_paths"]]
 
     try:
+        if page_paths and page_paths[0].suffix.lower() in TABULAR_EXTENSIONS:
+            df = read_tabular_dataframe(page_paths[0])
+            col_map, t_in, t_out, lat_ms, model_used = infer_column_mapping(
+                df, doc.sha256, llm=rt.llm
+            )
+            inferred_type, parsed_fields = parse_tabular_rows(df, col_map)
+            doc.doc_type = inferred_type
+            doc.doc_type_confidence = Decimal("0.950")
+            next_ver = _next_extraction_version(rt.db, doc.id)
+            extraction = Extraction(
+                document_id=doc.id,
+                version=next_ver,
+                fields=parsed_fields,
+                raw_llm_output=col_map.model_dump(mode="json"),
+                uncertain_fields=list(col_map.uncertain_fields),
+                model_name=model_used,
+                prompt_version="map_columns_v1",
+                tokens_in=t_in,
+                tokens_out=t_out,
+                latency_ms=lat_ms,
+            )
+            rt.db.add(extraction)
+            rt.db.flush()
+            _record_node_event(
+                rt.db,
+                document_id=doc.id,
+                node="extract",
+                status="ok",
+                input_summary={"tabular": True, "columns": list(df.columns)},
+                output_summary={
+                    "doc_type": inferred_type.value,
+                    "rows": len(parsed_fields.get("rows", [])),
+                },
+                tokens_in=t_in,
+                tokens_out=t_out,
+                duration_ms=lat_ms,
+            )
+            return {
+                "doc_type": inferred_type.value,
+                "doc_type_confidence": 0.95,
+                "extraction": {
+                    "extraction_id": str(extraction.id),
+                    "version": extraction.version,
+                    "fields": dict(extraction.fields or {}),
+                    "uncertain_fields": list(extraction.uncertain_fields or []),
+                    "model_name": extraction.model_name,
+                    "prompt_version": extraction.prompt_version,
+                    "tokens_in": t_in,
+                    "tokens_out": t_out,
+                    "latency_ms": lat_ms,
+                },
+            }
+
         extraction = extract_document(
             rt.db,
             doc,
@@ -306,13 +406,15 @@ def _ocr_crosscheck_node(state: PipelineState, config: RunnableConfig) -> dict[s
     assert doc is not None
     extraction = _load_extraction(rt.db, state)
 
-    if not rt.config.use_ocr_crosscheck:
+    if not rt.config.use_ocr_crosscheck or rt.is_tabular:
         _record_node_event(
             rt.db,
             document_id=doc.id,
             node="ocr_crosscheck",
             status="skipped",
-            output_summary={"reason": "disabled by config"},
+            output_summary={
+                "reason": "tabular upload" if rt.is_tabular else "disabled by config"
+            },
             duration_ms=_elapsed_ms(start),
         )
         return {"ocr": {"skipped": True, "ocr_text": None, "ocr_json": None}}
@@ -398,7 +500,7 @@ def _validate_node(state: PipelineState, config: RunnableConfig) -> dict[str, An
         uncertain = list(extraction.uncertain_fields or [])
         weights = (
             None
-            if rt.config.use_ocr_crosscheck
+            if (rt.config.use_ocr_crosscheck and not rt.is_tabular)
             else ConfidenceWeights(classifier=0.20, validators=0.60, ocr_agreement=0.0, certainty=0.20)
         )
         overall = compute_overall_confidence(
@@ -411,6 +513,30 @@ def _validate_node(state: PipelineState, config: RunnableConfig) -> dict[str, An
         extraction.validation_results = [dict(r) for r in results]
         extraction.overall_confidence = overall
         rt.db.flush()
+
+        # Cheque strict guard: words/figures mismatch, uncertain payee/amount, or unknown direction -> ALWAYS needs_review
+        if doc.doc_type == DocType.CHEQUE:
+            fields = dict(extraction.fields or {})
+            uncertain_set = {str(f).strip().lower() for f in uncertain}
+            amt_match_ok = all(
+                r["passed"] for r in results if r["check"] == "cheque_amount_match"
+            )
+            payee_missing = not str(fields.get("payee_name") or "").strip()
+            amount_missing = fields.get("amount_in_figures") is None
+            payee_uncertain = "payee_name" in uncertain_set or "payee" in uncertain_set
+            amt_uncertain = bool(
+                uncertain_set & {"amount_in_figures", "amount_in_words", "amount"}
+            )
+            direction_missing = rt.cheque_direction is None
+            if (
+                not amt_match_ok
+                or payee_missing
+                or amount_missing
+                or payee_uncertain
+                or amt_uncertain
+                or direction_missing
+            ):
+                rt.cheque_force_review = True
 
         all_passed = bool(results) and all(r["passed"] for r in results)
         _record_node_event(
@@ -469,6 +595,23 @@ def _map_node(state: PipelineState, config: RunnableConfig) -> dict[str, Any]:
 
     try:
         k = 5 if rt.config.use_memory else 0
+        if doc.doc_type in (DocType.BANK_STATEMENT, DocType.EXPENSE_LIST):
+            mapped_rows = map_rows_to_entries(
+                rt.db,
+                doc,
+                extraction,
+                llm=rt.llm,
+                embedder=rt.embedder,
+                k=k,
+            )
+            return {
+                "mapping": {
+                    "multi_row": True,
+                    "rows": mapped_rows,
+                    "needs_review": True,
+                }
+            }
+
         mapping_res = map_extraction_to_entry(
             rt.db,
             doc,
@@ -476,6 +619,7 @@ def _map_node(state: PipelineState, config: RunnableConfig) -> dict[str, Any]:
             llm=rt.llm,
             embedder=rt.embedder,
             k=k,
+            direction_override=rt.cheque_direction if doc.doc_type == DocType.CHEQUE else None,
         )
         mapping_dict = mapping_res.model_dump(mode="json")
         errors = list(state["errors"])
@@ -509,7 +653,11 @@ def _confidence_gate_node(state: PipelineState, config: RunnableConfig) -> dict[
 
     has_mapping_lines = bool(mapping.get("lines")) and not bool(mapping.get("needs_review"))
 
-    if errors or doc_type == DocType.UNKNOWN.value or not has_mapping_lines:
+    if mapping.get("multi_row"):
+        decision = "needs_review"
+    elif doc_type == DocType.CHEQUE.value and rt.cheque_force_review:
+        decision = "needs_review"
+    elif errors or doc_type == DocType.UNKNOWN.value or not has_mapping_lines:
         decision = "needs_review"
     elif not rt.config.use_confidence_gate:
         decision = "auto_post"
@@ -642,10 +790,52 @@ def _needs_review_node(state: PipelineState, config: RunnableConfig) -> dict[str
 
     doc.status = DocStatus.NEEDS_REVIEW
     draft_txn_id: str | None = None
+    draft_txn_ids: list[str] = []
     errors = list(state.get("errors", []))
     mapping = state.get("mapping", {})
+    ext_id = state.get("extraction", {}).get("extraction_id")
+    fields = dict(state.get("extraction", {}).get("fields", {}))
 
-    if mapping.get("lines") and not mapping.get("needs_review"):
+    if mapping.get("multi_row"):
+        for row_item in mapping.get("rows", []):
+            try:
+                row_idx = int(row_item.get("row_index", 0))
+                row_amt = Decimal(str(row_item.get("amount", "0")))
+                if row_amt <= Decimal("0") or len(row_item.get("lines", [])) < 2:
+                    continue
+                row_date = parse_date_value(row_item.get("date")) or date.today()
+                row_memo = f"row:{row_idx} | {row_item.get('reason') or row_item.get('description') or ''}".strip()
+                row_txn = post_transaction(
+                    doc.org_id,
+                    {
+                        "document_id": doc.id,
+                        "extraction_id": uuid.UUID(str(ext_id)) if ext_id else None,
+                        "txn_date": row_date,
+                        "description": row_item.get("description"),
+                        "counterparty": row_item.get("counterparty") or fields.get("account_holder"),
+                        "direction": TxnDirection(row_item["direction"]),
+                        "amount": row_amt,
+                        "currency": str(fields.get("currency") or "INR"),
+                        "category": row_item.get("category"),
+                        "status": TxnStatus.DRAFT,
+                        "source": "auto",
+                        "confidence": Decimal(f"{float(state.get('overall_confidence', 0.0)):.3f}"),
+                        "memo": row_memo,
+                    },
+                    [
+                        {
+                            "account_id": uuid.UUID(str(ln["account_id"])),
+                            "debit": Decimal(str(ln["debit"])),
+                            "credit": Decimal(str(ln["credit"])),
+                        }
+                        for ln in row_item.get("lines", [])
+                    ],
+                    db=rt.db,
+                )
+                draft_txn_ids.append(str(row_txn.id))
+            except Exception as exc:
+                errors.append(f"row {row_item.get('row_index')} draft save skipped: {exc}")
+    elif mapping.get("lines") and not mapping.get("needs_review"):
         try:
             txn_data, lines = _build_txn_payload(state, status=TxnStatus.DRAFT)
             if txn_data["amount"] > Decimal("0") and len(lines) >= 2:
@@ -659,7 +849,11 @@ def _needs_review_node(state: PipelineState, config: RunnableConfig) -> dict[str
         document_id=doc.id,
         node="needs_review",
         status="ok",
-        output_summary={"draft_transaction_id": draft_txn_id, "errors": errors},
+        output_summary={
+            "draft_transaction_id": draft_txn_id,
+            "draft_transaction_ids": draft_txn_ids,
+            "errors": errors,
+        },
         duration_ms=_elapsed_ms(start),
     )
     return {"decision": "needs_review", "errors": errors}
@@ -682,7 +876,7 @@ def build_pipeline_graph():
     graph.add_conditional_edges(
         "intake_check",
         _route_after_intake,
-        {"classify": "classify", "needs_review": "needs_review"},
+        {"classify": "classify", "extract": "extract", "needs_review": "needs_review"},
     )
     graph.add_conditional_edges(
         "classify",

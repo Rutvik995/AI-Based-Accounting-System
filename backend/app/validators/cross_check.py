@@ -160,6 +160,7 @@ def validate_duplicate(
     org_id: uuid.UUID,
     *,
     counterparty: str | None = None,
+    description: str | None = None,
     amount: Any = None,
     txn_date: Any = None,
     invoice_number: str | None = None,
@@ -169,6 +170,7 @@ def validate_duplicate(
     dec_amount = to_decimal(amount)
     parsed_date = parse_date_value(txn_date)
     clean_cp = counterparty.strip() if counterparty else None
+    clean_desc = description.strip() if description else None
     clean_inv = invoice_number.strip() if invoice_number else None
 
     base_filter = [
@@ -192,6 +194,23 @@ def validate_duplicate(
                 "duplicate",
                 False,
                 f"Duplicate posted transaction {dup_txn.id} for counterparty={clean_cp!r}, "
+                f"amount={dec_amount}, date={parsed_date.isoformat()}",
+            )
+
+    if clean_desc and dec_amount is not None and parsed_date is not None:
+        dup_desc = db.scalar(
+            select(Transaction).where(
+                *base_filter,
+                func.lower(Transaction.description) == clean_desc.lower(),
+                Transaction.amount == dec_amount,
+                Transaction.txn_date == parsed_date,
+            )
+        )
+        if dup_desc is not None:
+            return make_result(
+                "duplicate",
+                False,
+                f"Duplicate posted transaction {dup_desc.id} for description={clean_desc!r}, "
                 f"amount={dec_amount}, date={parsed_date.isoformat()}",
             )
 

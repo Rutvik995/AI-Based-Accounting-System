@@ -42,7 +42,7 @@ from app.models.entities import (
     Transaction,
     User,
 )
-from app.models.enums import DocStatus, TxnDirection, TxnStatus
+from app.models.enums import DocStatus, DocType, TxnDirection, TxnStatus
 from app.schemas.documents import (
     DocumentApproveRequest,
     DocumentApproveResponse,
@@ -52,6 +52,7 @@ from app.schemas.documents import (
     DocumentProcessResponse,
     DocumentRejectRequest,
     DocumentRejectResponse,
+    DocumentRowOut,
     DocumentSummary,
     DocumentUploadResponse,
     ExtractionDetailOut,
@@ -65,6 +66,8 @@ from app.services.preprocess import (
     batch_pages_for_llm,
     preprocess_document,
 )
+from app.services.tabular import TABULAR_EXTENSIONS, TabularParseError, read_tabular_dataframe
+from app.validators.cross_check import validate_duplicate
 from app.validators.types import parse_date_value
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -72,12 +75,17 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".pdf"}
+ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".pdf", ".csv", ".xlsx"}
 ALLOWED_CONTENT_TYPES = {
     "image/png",
     "image/jpeg",
     "image/jpg",
     "application/pdf",
+    "text/csv",
+    "application/csv",
+    "text/plain",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     "application/octet-stream",
 }
 
@@ -119,10 +127,17 @@ def _detect_file_type(data: bytes, filename: str | None, content_type: str | Non
         return "image/jpeg", ".jpg"
     if data.startswith(b"%PDF-"):
         return "application/pdf", ".pdf"
+    if ext == ".xlsx" and data.startswith(b"PK\x03\x04"):
+        return (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xlsx",
+        )
+    if ext == ".csv":
+        return "text/csv", ".csv"
 
     raise HTTPException(
         status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-        detail="File content does not match PNG, JPG, or PDF format.",
+        detail="File content does not match PNG, JPG, PDF, CSV, or XLSX format.",
     )
 
 
@@ -247,10 +262,11 @@ async def upload_document(
     query_org_id: uuid.UUID | None = Query(default=None, alias="org_id"),
     header_org_id: uuid.UUID | None = Header(default=None, alias="X-Org-Id"),
     include_ocr_variant: bool = Form(default=False),
+    cheque_direction: TxnDirection | None = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> JSONResponse | DocumentUploadResponse:
-    """Upload a PNG/JPG/PDF document, deduplicate per org, store, and preprocess."""
+    """Upload a PNG/JPG/PDF/CSV/XLSX document, deduplicate per org, store, and preprocess."""
     org_id = _resolve_authenticated_org_id(
         current_user, form_org_id, query_org_id, header_org_id
     )
@@ -283,11 +299,20 @@ async def upload_document(
 
     try:
         original_path.write_bytes(raw_bytes)
-        preprocess_result = preprocess_document(
-            original_path,
-            output_dir=doc_dir / "pages",
-            include_ocr_variant=include_ocr_variant,
-        )
+        if canonical_ext in TABULAR_EXTENSIONS:
+            read_tabular_dataframe(original_path)
+            page_count = 1
+            page_paths: list[Path] = []
+            ocr_paths: list[Path] = []
+        else:
+            preprocess_result = preprocess_document(
+                original_path,
+                output_dir=doc_dir / "pages",
+                include_ocr_variant=include_ocr_variant,
+            )
+            page_count = preprocess_result.page_count
+            page_paths = preprocess_result.page_paths
+            ocr_paths = preprocess_result.ocr_page_paths
 
         doc = Document(
             org_id=org_id,
@@ -296,13 +321,23 @@ async def upload_document(
             original_filename=safe_filename,
             mime_type=canonical_mime,
             sha256=sha256,
-            page_count=preprocess_result.page_count,
+            page_count=page_count,
             status=DocStatus.UPLOADED,
         )
         db.add(doc)
+        if cheque_direction is not None:
+            db.flush()
+            db.add(
+                AgentEvent(
+                    document_id=doc.id,
+                    node="upload_metadata",
+                    status="ok",
+                    input_summary={"cheque_direction": cheque_direction.value},
+                )
+            )
         db.commit()
         db.refresh(doc)
-    except PreprocessingError as exc:
+    except (PreprocessingError, TabularParseError) as exc:
         db.rollback()
         shutil.rmtree(doc_dir, ignore_errors=True)
         raise HTTPException(
@@ -317,8 +352,8 @@ async def upload_document(
     return _build_upload_response(
         doc,
         duplicate=False,
-        page_paths=preprocess_result.page_paths,
-        ocr_paths=preprocess_result.ocr_page_paths,
+        page_paths=page_paths,
+        ocr_paths=ocr_paths,
     )
 
 
@@ -447,18 +482,16 @@ def get_document_detail(
         .order_by(AgentEvent.id.asc())
     ).all()
 
-    txn = db.scalar(
+    txns = db.scalars(
         select(Transaction)
         .where(Transaction.document_id == doc.id, Transaction.org_id == current_user.org_id)
-        .order_by(Transaction.created_at.desc())
-    )
+        .order_by(Transaction.created_at.asc())
+    ).all()
 
-    mapping_out: DocumentMappingOut | None = None
-    map_event = next((e for e in reversed(events) if e.node == "map"), None)
-    if txn is not None:
+    def _load_txn_lines(target_txn: Transaction) -> tuple[JournalEntry | None, list[DocumentJournalLineOut]]:
         entry = db.scalar(
             select(JournalEntry).where(
-                JournalEntry.transaction_id == txn.id,
+                JournalEntry.transaction_id == target_txn.id,
                 JournalEntry.org_id == current_user.org_id,
             )
         )
@@ -482,6 +515,13 @@ def get_document_detail(
                 )
                 for jl, acc in line_rows
             ]
+        return entry, lines_out
+
+    txn = txns[-1] if txns else None
+    mapping_out: DocumentMappingOut | None = None
+    map_event = next((e for e in reversed(events) if e.node == "map"), None)
+    if txn is not None:
+        entry, lines_out = _load_txn_lines(txn)
         mapping_out = DocumentMappingOut(
             transaction_id=txn.id,
             transaction_status=txn.status,
@@ -500,6 +540,54 @@ def get_document_detail(
             reason=map_event.error,
         )
 
+    rows_out: list[DocumentRowOut] = []
+    if len(txns) > 1 or doc.doc_type in (DocType.BANK_STATEMENT, DocType.EXPENSE_LIST):
+        for idx, row_txn in enumerate(txns):
+            row_entry, row_lines = _load_txn_lines(row_txn)
+            row_idx = idx
+            if row_entry and row_entry.memo and row_entry.memo.startswith("row:"):
+                try:
+                    row_idx = int(row_entry.memo.split("|", 1)[0].split(":", 1)[1].strip())
+                except ValueError:
+                    row_idx = idx
+            dup_res = (
+                validate_duplicate(
+                    db,
+                    current_user.org_id,
+                    counterparty=row_txn.counterparty,
+                    description=row_txn.description,
+                    amount=row_txn.amount,
+                    txn_date=row_txn.txn_date,
+                    exclude_transaction_id=row_txn.id,
+                )
+                if row_txn.status == TxnStatus.DRAFT
+                else {"passed": True, "detail": ""}
+            )
+            rows_out.append(
+                DocumentRowOut(
+                    transaction_id=row_txn.id,
+                    row_index=row_idx,
+                    txn_date=row_txn.txn_date,
+                    description=row_txn.description,
+                    counterparty=row_txn.counterparty,
+                    direction=row_txn.direction,
+                    amount=row_txn.amount,
+                    category=row_txn.category,
+                    status=row_txn.status,
+                    is_duplicate=not dup_res["passed"],
+                    duplicate_detail=None if dup_res["passed"] else dup_res["detail"],
+                    lines=row_lines,
+                )
+            )
+        rows_out.sort(key=lambda r: r.row_index)
+
+    upload_meta = next((e for e in reversed(events) if e.node == "upload_metadata"), None)
+    cheque_dir: TxnDirection | None = None
+    if upload_meta and upload_meta.input_summary:
+        raw_cd = upload_meta.input_summary.get("cheque_direction")
+        if raw_cd in ("sent", "received"):
+            cheque_dir = TxnDirection(raw_cd)
+
     validation_list = list(latest_ext.validation_results or []) if latest_ext else []
 
     return DocumentDetailResponse(
@@ -513,11 +601,14 @@ def get_document_detail(
         page_count=doc.page_count,
         doc_type=doc.doc_type,
         doc_type_confidence=doc.doc_type_confidence,
+        overall_confidence=latest_ext.overall_confidence if latest_ext else None,
         status=doc.status,
         created_at=doc.created_at,
+        cheque_direction=cheque_dir,
         extraction=ExtractionDetailOut.model_validate(latest_ext) if latest_ext else None,
         validation_results=validation_list,
         mapping=mapping_out,
+        rows=rows_out,
         trace_events=[TraceEventOut.model_validate(ev) for ev in events],
     )
 
@@ -760,3 +851,203 @@ def reject_document(
         status=doc.status,
         reason=reason,
     )
+
+
+def _sync_multi_row_document_status(db: Session, doc: Document, org_id: uuid.UUID) -> None:
+    txns = db.scalars(
+        select(Transaction).where(
+            Transaction.document_id == doc.id,
+            Transaction.org_id == org_id,
+        )
+    ).all()
+    if any(t.status == TxnStatus.DRAFT for t in txns):
+        return
+    if any(t.status == TxnStatus.POSTED for t in txns):
+        doc.status = DocStatus.APPROVED
+    else:
+        doc.status = DocStatus.REJECTED
+
+
+@router.post(
+    "/{document_id}/rows/{transaction_id}/approve",
+    response_model=DocumentApproveResponse,
+)
+def approve_document_row(
+    document_id: uuid.UUID,
+    transaction_id: uuid.UUID,
+    body: DocumentApproveRequest | None = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentApproveResponse:
+    """Approve and post a single row transaction from a multi-row document."""
+    payload = body or DocumentApproveRequest()
+    doc = _get_org_document(db, document_id, current_user.org_id)
+    row_txn = db.scalar(
+        select(Transaction).where(
+            Transaction.id == transaction_id,
+            Transaction.document_id == doc.id,
+            Transaction.org_id == current_user.org_id,
+        )
+    )
+    if row_txn is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Row transaction {transaction_id} not found for document {document_id}.",
+        )
+    if row_txn.status == TxnStatus.POSTED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Row transaction is already posted.",
+        )
+
+    row_entry = db.scalar(
+        select(JournalEntry).where(
+            JournalEntry.transaction_id == row_txn.id,
+            JournalEntry.org_id == current_user.org_id,
+        )
+    )
+    orig_memo = row_entry.memo if row_entry is not None else None
+    row_prefix = ""
+    if orig_memo and orig_memo.startswith("row:"):
+        row_prefix = orig_memo.split("|", 1)[0].strip() + " | "
+
+    line_dicts: list[dict[str, Any]] = []
+    if payload.lines is not None:
+        line_dicts = [
+            {"account_id": ln.account_id, "debit": ln.debit, "credit": ln.credit}
+            for ln in payload.lines
+        ]
+    elif row_entry is not None:
+        existing_lines = db.scalars(
+            select(JournalLine).where(JournalLine.journal_entry_id == row_entry.id)
+        ).all()
+        line_dicts = [
+            {"account_id": jl.account_id, "debit": jl.debit, "credit": jl.credit}
+            for jl in existing_lines
+        ]
+
+    if len(line_dicts) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least 2 balanced journal lines are required to approve a row.",
+        )
+
+    try:
+        txn_date = payload.txn_date or row_txn.txn_date
+        description = payload.description if payload.description is not None else row_txn.description
+        counterparty = payload.counterparty if payload.counterparty is not None else row_txn.counterparty
+        direction = payload.direction or row_txn.direction
+        amount = payload.amount if payload.amount is not None else row_txn.amount
+        category = payload.category if payload.category is not None else row_txn.category
+        extraction_id = row_txn.extraction_id
+        memo_base = payload.memo or description or ""
+        memo = (
+            memo_base
+            if memo_base.startswith("row:")
+            else f"{row_prefix}{memo_base}".strip(" |")
+        ) or None
+
+        db.execute(
+            delete(Transaction).where(
+                Transaction.id == row_txn.id,
+                Transaction.org_id == current_user.org_id,
+            )
+        )
+        db.flush()
+
+        posted_txn = post_transaction(
+            current_user.org_id,
+            {
+                "document_id": doc.id,
+                "extraction_id": extraction_id,
+                "txn_date": txn_date,
+                "description": description,
+                "counterparty": counterparty,
+                "direction": direction,
+                "amount": amount,
+                "currency": row_txn.currency,
+                "category": category,
+                "status": TxnStatus.POSTED,
+                "source": "reviewed",
+                "confidence": row_txn.confidence,
+                "created_by": current_user.id,
+                "approved_by": current_user.id,
+                "memo": memo,
+            },
+            line_dicts,
+            db=db,
+        )
+        mem_example = add_example_from_transaction(db, posted_txn)
+        _sync_multi_row_document_status(db, doc, current_user.org_id)
+        db.add(
+            AgentEvent(
+                document_id=doc.id,
+                node="human_approve_row",
+                status="ok",
+                output_summary={
+                    "transaction_id": str(posted_txn.id),
+                    "memory_example_id": str(mem_example.id),
+                },
+            )
+        )
+        db.commit()
+    except LedgerValidationError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return DocumentApproveResponse(
+        document_id=doc.id,
+        status=doc.status,
+        transaction_id=posted_txn.id,
+        corrections_saved=0,
+        memory_example_id=mem_example.id,
+    )
+
+
+@router.post(
+    "/{document_id}/rows/{transaction_id}/reject",
+    response_model=DocumentRejectResponse,
+)
+def reject_document_row(
+    document_id: uuid.UUID,
+    transaction_id: uuid.UUID,
+    body: DocumentRejectRequest | None = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentRejectResponse:
+    """Void a single draft row transaction (e.g. duplicate or unwanted row)."""
+    doc = _get_org_document(db, document_id, current_user.org_id)
+    row_txn = db.scalar(
+        select(Transaction).where(
+            Transaction.id == transaction_id,
+            Transaction.document_id == doc.id,
+            Transaction.org_id == current_user.org_id,
+        )
+    )
+    if row_txn is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Row transaction {transaction_id} not found for document {document_id}.",
+        )
+    if row_txn.status == TxnStatus.POSTED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Already posted row transaction cannot be voided via row reject.",
+        )
+
+    reason = body.reason if body else None
+    row_txn.status = TxnStatus.VOID
+    _sync_multi_row_document_status(db, doc, current_user.org_id)
+    db.add(
+        AgentEvent(
+            document_id=doc.id,
+            node="human_reject_row",
+            status="ok",
+            output_summary={"transaction_id": str(row_txn.id), "reason": reason},
+        )
+    )
+    db.commit()
+    return DocumentRejectResponse(document_id=doc.id, status=doc.status, reason=reason)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date as DateType
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -149,4 +149,20 @@ class ExpenseListRow(BaseModel):
 
 class ExpenseList(BaseModel):
     rows: list[ExpenseListRow] = Field(default_factory=list)
+    uncertain_fields: list[str] = Field(default_factory=list)
+
+
+class ColumnMapping(BaseModel):
+    """LLM column mapping for CSV/XLSX bank statements and expense lists."""
+
+    doc_type: Literal["bank_statement", "expense_list"] = "expense_list"
+    date_column: str
+    description_column: str
+    counterparty_column: str | None = None
+    debit_column: str | None = None
+    credit_column: str | None = None
+    amount_column: str | None = None
+    direction_column: str | None = None
+    balance_column: str | None = None
+    default_direction: TxnDirection = TxnDirection.SENT
     uncertain_fields: list[str] = Field(default_factory=list)

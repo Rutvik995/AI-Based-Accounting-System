@@ -128,6 +128,21 @@ export interface DocumentMapping {
   lines: DocumentJournalLine[];
 }
 
+export interface DocumentRowOut {
+  transaction_id: string;
+  row_index: number;
+  txn_date: string;
+  description: string | null;
+  counterparty: string | null;
+  direction: TxnDirection;
+  amount: string;
+  category: string | null;
+  status: TxnStatus;
+  is_duplicate: boolean;
+  duplicate_detail: string | null;
+  lines: DocumentJournalLine[];
+}
+
 export interface DocumentDetailResponse {
   id: string;
   org_id: string;
@@ -139,11 +154,14 @@ export interface DocumentDetailResponse {
   page_count: number;
   doc_type: DocType;
   doc_type_confidence: string | null;
+  overall_confidence?: string | null;
   status: DocStatus;
   created_at: string;
+  cheque_direction?: TxnDirection | null;
   extraction: ExtractionDetail | null;
   validation_results: ValidationCheck[];
   mapping: DocumentMapping | null;
+  rows: DocumentRowOut[];
   trace_events: TraceEvent[];
 }
 
@@ -362,20 +380,32 @@ export const api = {
     });
   },
 
-  uploadDocument(file: File, includeOcrVariant = true): Promise<DocumentUploadResponse> {
+  uploadDocument(
+    file: File,
+    includeOcrVariant = true,
+    chequeDirection?: TxnDirection | ""
+  ): Promise<DocumentUploadResponse> {
     const form = new FormData();
     form.append("file", file);
     form.append("include_ocr_variant", String(includeOcrVariant));
+    if (chequeDirection) {
+      form.append("cheque_direction", chequeDirection);
+    }
     return apiFetch<DocumentUploadResponse>("/documents", {
       method: "POST",
       body: form,
     });
   },
 
-  processDocument(documentId: string): Promise<DocumentProcessResponse> {
+  processDocument(
+    documentId: string,
+    chequeDirection?: TxnDirection | ""
+  ): Promise<DocumentProcessResponse> {
     return apiFetch<DocumentProcessResponse>(`/documents/${documentId}/process`, {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(
+        chequeDirection ? { cheque_direction: chequeDirection } : {}
+      ),
     });
   },
 
@@ -403,6 +433,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ reason: reason || null }),
     });
+  },
+
+  approveDocumentRow(
+    documentId: string,
+    transactionId: string,
+    payload: DocumentApprovePayload
+  ): Promise<DocumentApproveResponse> {
+    return apiFetch<DocumentApproveResponse>(
+      `/documents/${documentId}/rows/${transactionId}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  rejectDocumentRow(
+    documentId: string,
+    transactionId: string,
+    reason?: string
+  ): Promise<DocumentRejectResponse> {
+    return apiFetch<DocumentRejectResponse>(
+      `/documents/${documentId}/rows/${transactionId}/reject`,
+      {
+        method: "POST",
+        body: JSON.stringify({ reason: reason || null }),
+      }
+    );
   },
 
   async fetchDocumentImageUrl(documentId: string, page = 1): Promise<string> {

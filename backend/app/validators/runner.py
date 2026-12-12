@@ -17,6 +17,7 @@ from app.services.ocr import OCRResult
 from app.validators.accounting import (
     validate_date_valid,
     validate_gstin,
+    validate_running_balance,
     validate_tax_split,
     validate_totals,
 )
@@ -128,6 +129,40 @@ def run_validators_for_extraction(
                 results.append(
                     make_result("date_valid", True, f"All {len(rows)} row dates valid")
                 )
+
+            if document.doc_type == DocType.BANK_STATEMENT:
+                results.append(validate_running_balance(rows))
+
+            if db is not None:
+                dup_indices: list[int] = []
+                for idx, row in enumerate(rows):
+                    amt = row.get("amount")
+                    if amt is None:
+                        deb = row.get("debit")
+                        cred = row.get("credit")
+                        amt = deb if deb not in (None, "", 0, "0", "0.00") else cred
+                    dup_res = validate_duplicate(
+                        db,
+                        document.org_id,
+                        counterparty=row.get("counterparty"),
+                        description=row.get("description"),
+                        amount=amt,
+                        txn_date=row.get("date"),
+                    )
+                    if not dup_res["passed"]:
+                        dup_indices.append(idx)
+                if dup_indices:
+                    results.append(
+                        make_result(
+                            "duplicate",
+                            False,
+                            f"Duplicate posted row(s) at indices: {dup_indices}",
+                        )
+                    )
+                else:
+                    results.append(
+                        make_result("duplicate", True, "No duplicate posted rows found")
+                    )
 
     else:
         results.append(

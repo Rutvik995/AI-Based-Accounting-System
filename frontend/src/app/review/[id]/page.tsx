@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileSpreadsheet,
   Plus,
   RotateCcw,
   Trash2,
@@ -21,11 +22,18 @@ import {
   api,
   ApiError,
   DocumentDetailResponse,
+  DocumentRowOut,
   formatINR,
   toPaise,
   TxnDirection,
   ValidationCheck,
 } from "@/lib/api";
+
+interface RowEditState {
+  debitAccountId: string;
+  creditAccountId: string;
+  category: string;
+}
 
 interface EditableLine {
   key: string;
@@ -115,6 +123,8 @@ export default function DocumentReviewPage() {
   const [traceOpen, setTraceOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [rowEdits, setRowEdits] = useState<Record<string, RowEditState>>({});
   const [actionMessage, setActionMessage] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
@@ -164,6 +174,18 @@ export default function DocumentReviewPage() {
           { key: "line-1", account_id: accts[1]?.id || "", debit: "0.00", credit: "0.00" },
         ]);
       }
+
+      const nextRowEdits: Record<string, RowEditState> = {};
+      for (const r of detail.rows || []) {
+        const debitLine = r.lines.find((l) => Number(l.debit) > 0);
+        const creditLine = r.lines.find((l) => Number(l.credit) > 0);
+        nextRowEdits[r.transaction_id] = {
+          debitAccountId: debitLine?.account_id || accts[0]?.id || "",
+          creditAccountId: creditLine?.account_id || accts[1]?.id || "",
+          category: r.category || "",
+        };
+      }
+      setRowEdits(nextRowEdits);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to load document.");
     } finally {
@@ -175,7 +197,17 @@ export default function DocumentReviewPage() {
     void loadData();
   }, [loadData]);
 
+  const isTabularDoc =
+    doc?.mime_type === "text/csv" ||
+    doc?.mime_type === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
   useEffect(() => {
+    if (!doc) return;
+    if (isTabularDoc) {
+      setImageUrl(null);
+      setImageError(null);
+      return;
+    }
     let activeUrl: string | null = null;
     let cancelled = false;
     setImageError(null);
@@ -198,7 +230,7 @@ export default function DocumentReviewPage() {
       cancelled = true;
       if (activeUrl) URL.revokeObjectURL(activeUrl);
     };
-  }, [docId, page]);
+  }, [doc, docId, isTabularDoc, page]);
 
   const fieldFlags = useMemo(() => {
     if (!doc) return {};
@@ -330,6 +362,56 @@ export default function DocumentReviewPage() {
     }
   }
 
+  async function handleApproveRow(row: DocumentRowOut) {
+    if (!doc) return;
+    const edit = rowEdits[row.transaction_id];
+    if (!edit?.debitAccountId || !edit?.creditAccountId) {
+      setError("Please select both a debit and credit account for the row.");
+      return;
+    }
+    setRowBusyId(row.transaction_id);
+    setError(null);
+    setActionMessage(null);
+    try {
+      await api.approveDocumentRow(doc.id, row.transaction_id, {
+        lines: [
+          { account_id: edit.debitAccountId, debit: row.amount, credit: "0.00" },
+          { account_id: edit.creditAccountId, debit: "0.00", credit: row.amount },
+        ],
+        direction: row.direction,
+        category: edit.category || undefined,
+        counterparty: row.counterparty || undefined,
+        txn_date: row.txn_date,
+      });
+      setActionMessage(`Row #${row.row_index + 1} approved and posted to ledger.`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to approve row.");
+    } finally {
+      setRowBusyId(null);
+    }
+  }
+
+  async function handleRejectRow(row: DocumentRowOut) {
+    if (!doc) return;
+    setRowBusyId(row.transaction_id);
+    setError(null);
+    setActionMessage(null);
+    try {
+      await api.rejectDocumentRow(
+        doc.id,
+        row.transaction_id,
+        "Voided during statement/list review"
+      );
+      setActionMessage(`Row #${row.row_index + 1} marked as void.`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to void row.");
+    } finally {
+      setRowBusyId(null);
+    }
+  }
+
   if (loading) {
     return (
       <AppShell>
@@ -450,7 +532,20 @@ export default function DocumentReviewPage() {
             </div>
 
             <div className="h-[72vh] overflow-auto bg-slate-100 p-3 flex items-start justify-center">
-              {imageError ? (
+              {isTabularDoc ? (
+                <div className="mt-16 max-w-xs text-center space-y-2 p-6 bg-white rounded-xl border border-slate-200 shadow-sm">
+                  <FileSpreadsheet className="w-10 h-10 text-emerald-600 mx-auto" />
+                  <p className="text-sm font-semibold text-slate-900">
+                    Spreadsheet Upload
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {doc.original_filename || "Tabular file"} ({doc.mime_type})
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    Parsed {doc.rows.length || statementRows.length} transaction rows directly using pandas. Review and approve each row on the right.
+                  </p>
+                </div>
+              ) : imageError ? (
                 <p className="text-xs text-red-600 mt-8">{imageError}</p>
               ) : imageUrl ? (
                 // eslint-disable-next-line @next/next/no-img-element
@@ -561,7 +656,7 @@ export default function DocumentReviewPage() {
                 </div>
               )}
 
-              {statementRows.length > 0 && (
+              {doc.rows.length === 0 && statementRows.length > 0 && (
                 <div className="pt-2">
                   <p className="text-xs font-medium text-slate-700 mb-1.5">
                     Extracted Rows ({statementRows.length})
@@ -629,6 +724,229 @@ export default function DocumentReviewPage() {
               )}
             </section>
 
+            {doc.doc_type === "cheque" && !doc.cheque_direction && !isFinalized && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold">Cheque direction undetermined:</span>{" "}
+                  Confirm below whether this cheque was <span className="font-semibold">sent</span> (issued) or{" "}
+                  <span className="font-semibold">received</span> (deposited) before approving.
+                </div>
+              </div>
+            )}
+
+            {doc.rows.length > 0 ? (
+              <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Statement / List Rows ({doc.rows.length})
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Review mapped accounts and approve or void each row individually.
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-slate-600">
+                    {doc.rows.filter((r) => r.status === "posted").length} posted •{" "}
+                    {doc.rows.filter((r) => r.status === "draft").length} draft
+                  </span>
+                </div>
+
+                <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                      <tr>
+                        <th className="px-2.5 py-2">#</th>
+                        <th className="px-2.5 py-2">Date</th>
+                        <th className="px-2.5 py-2">Description</th>
+                        <th className="px-2.5 py-2">Amount</th>
+                        <th className="px-2.5 py-2">Debit Account</th>
+                        <th className="px-2.5 py-2">Credit Account</th>
+                        <th className="px-2.5 py-2">Category</th>
+                        <th className="px-2.5 py-2">Status</th>
+                        <th className="px-2.5 py-2 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {doc.rows.map((row) => {
+                        const edit = rowEdits[row.transaction_id] || {
+                          debitAccountId: "",
+                          creditAccountId: "",
+                          category: row.category || "",
+                        };
+                        const rowLocked = isFinalized || row.status !== "draft";
+                        const busy = rowBusyId === row.transaction_id;
+
+                        return (
+                          <tr
+                            key={row.transaction_id}
+                            className={row.is_duplicate ? "bg-amber-50/50" : undefined}
+                          >
+                            <td className="px-2.5 py-2 font-mono text-slate-500">
+                              {row.row_index + 1}
+                            </td>
+                            <td className="px-2.5 py-2 whitespace-nowrap font-mono">
+                              {row.txn_date}
+                            </td>
+                            <td className="px-2.5 py-2 max-w-[200px]">
+                              <div className="font-medium text-slate-800 truncate" title={row.description || ""}>
+                                {row.description || row.counterparty || "—"}
+                              </div>
+                              {row.is_duplicate && (
+                                <span
+                                  title={row.duplicate_detail || "Potential duplicate"}
+                                  className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-medium"
+                                >
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Duplicate
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-2 whitespace-nowrap">
+                              <div className="font-mono font-medium text-slate-900">
+                                {formatINR(row.amount)}
+                              </div>
+                              <span
+                                className={`text-[10px] font-medium ${
+                                  row.direction === "received"
+                                    ? "text-emerald-700"
+                                    : "text-rose-700"
+                                }`}
+                              >
+                                {row.direction}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-2 min-w-[140px]">
+                              <select
+                                disabled={rowLocked || busy}
+                                value={edit.debitAccountId}
+                                onChange={(e) =>
+                                  setRowEdits((prev) => ({
+                                    ...prev,
+                                    [row.transaction_id]: {
+                                      ...edit,
+                                      debitAccountId: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="w-full px-1.5 py-1 border border-slate-300 rounded bg-white text-[11px]"
+                              >
+                                <option value="">Debit account...</option>
+                                {accounts.map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.code} — {a.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="px-2.5 py-2 min-w-[140px]">
+                              <select
+                                disabled={rowLocked || busy}
+                                value={edit.creditAccountId}
+                                onChange={(e) =>
+                                  setRowEdits((prev) => ({
+                                    ...prev,
+                                    [row.transaction_id]: {
+                                      ...edit,
+                                      creditAccountId: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="w-full px-1.5 py-1 border border-slate-300 rounded bg-white text-[11px]"
+                              >
+                                <option value="">Credit account...</option>
+                                {accounts.map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.code} — {a.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="px-2.5 py-2 min-w-[110px]">
+                              <input
+                                type="text"
+                                disabled={rowLocked || busy}
+                                value={edit.category}
+                                onChange={(e) =>
+                                  setRowEdits((prev) => ({
+                                    ...prev,
+                                    [row.transaction_id]: {
+                                      ...edit,
+                                      category: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="w-full px-1.5 py-1 border border-slate-300 rounded text-[11px]"
+                              />
+                            </td>
+                            <td className="px-2.5 py-2">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                                  row.status === "posted"
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : row.status === "void"
+                                      ? "bg-slate-100 text-slate-500"
+                                      : "bg-amber-50 text-amber-700"
+                                }`}
+                              >
+                                {row.status}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-2 text-right whitespace-nowrap space-x-1">
+                              {row.status === "draft" && !isFinalized ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => handleApproveRow(row)}
+                                    className="px-2 py-1 rounded bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {busy ? "..." : "Approve"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => handleRejectRow(row)}
+                                    className="px-2 py-1 rounded border border-rose-300 text-rose-700 bg-rose-50 hover:bg-rose-100 text-[11px] font-medium disabled:opacity-50 cursor-pointer"
+                                  >
+                                    Void
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {!isFinalized && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={rejectReason}
+                        onChange={(e) => setRejectReason(e.target.value)}
+                        placeholder="Optional document rejection reason..."
+                        className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs w-56"
+                      />
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={handleReject}
+                        className="px-3 py-1.5 rounded-lg border border-rose-300 text-rose-700 bg-rose-50 hover:bg-rose-100 text-xs font-medium disabled:opacity-50 cursor-pointer"
+                      >
+                        Reject Entire Document
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+            ) : (
+            <>
             {/* Double-Entry Journal Lines */}
             <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -822,6 +1140,8 @@ export default function DocumentReviewPage() {
                 </div>
               )}
             </section>
+            </>
+            )}
 
             {/* Collapsible Agent Trace Panel */}
             <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">

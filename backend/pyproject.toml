@@ -26,6 +26,8 @@ dependencies = [
     "python-multipart",
     "rapidfuzz",
     "PyJWT",
+    "pandas",
+    "openpyxl",
 ]
 
 [project.optional-dependencies]

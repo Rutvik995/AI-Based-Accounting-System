@@ -92,6 +92,8 @@ def discover_samples(samples_dir: Path) -> list[SampleSpec]:
         rel = path.relative_to(root).with_suffix("")
         sample_id = "__".join(rel.parts)
 
+        is_synthetic = bool(raw_gt.get("is_synthetic", False))
+        source = str(raw_gt.get("source") or ("synthetic" if is_synthetic else "real")).lower()
         found.append(
             SampleSpec(
                 sample_id=sample_id,
@@ -101,6 +103,9 @@ def discover_samples(samples_dir: Path) -> list[SampleSpec]:
                 ground_truth_fields=gt_fields,
                 reference_date=raw_gt.get("reference_date"),
                 actual_outcome_note=raw_gt.get("actual_outcome_note"),
+                is_synthetic=is_synthetic,
+                source=source,
+                is_control=bool(raw_gt.get("is_control", False)),
             )
         )
     return found
@@ -224,6 +229,9 @@ def diagnose_sample(
             "filename": sample.file_path.name,
             "expected_doc_type": sample.expected_doc_type.value,
             "reference_date": ref_date_str,
+            "is_synthetic": sample.is_synthetic,
+            "source": sample.source,
+            "is_control": sample.is_control,
             "actual_outcome_note": sample.actual_outcome_note,
             "sent_images": sent_images_info,
         }
@@ -541,6 +549,9 @@ def diagnose_sample(
         "expected_doc_type": sample.expected_doc_type.value,
         "predicted_doc_type": pred_doc_type.value,
         "doc_type_correct": pred_doc_type == sample.expected_doc_type,
+        "is_synthetic": sample.is_synthetic,
+        "source": sample.source,
+        "is_control": sample.is_control,
         "extracted_fields": ext_fields,
         "ocr_text": ocr_text,
         "field_comparisons": field_comps,

@@ -20,6 +20,9 @@ def write_summary_csv(records: list[dict[str, Any]], out_path: Path) -> None:
     fieldnames = [
         "sample_id",
         "filename",
+        "source",
+        "is_synthetic",
+        "is_control",
         "expected_doc_type",
         "predicted_doc_type",
         "doc_type_correct",
@@ -48,6 +51,9 @@ def write_summary_csv(records: list[dict[str, Any]], out_path: Path) -> None:
                     {
                         "sample_id": rec["sample_id"],
                         "filename": rec["filename"],
+                        "source": rec.get("source", "real"),
+                        "is_synthetic": bool(rec.get("is_synthetic", False)),
+                        "is_control": bool(rec.get("is_control", False)),
                         "expected_doc_type": rec["expected_doc_type"],
                         "predicted_doc_type": rec["predicted_doc_type"],
                         "doc_type_correct": rec["doc_type_correct"],
@@ -73,6 +79,9 @@ def write_summary_csv(records: list[dict[str, Any]], out_path: Path) -> None:
                     {
                         "sample_id": rec["sample_id"],
                         "filename": rec["filename"],
+                        "source": rec.get("source", "real"),
+                        "is_synthetic": bool(rec.get("is_synthetic", False)),
+                        "is_control": bool(rec.get("is_control", False)),
                         "expected_doc_type": rec["expected_doc_type"],
                         "predicted_doc_type": rec["predicted_doc_type"],
                         "doc_type_correct": rec["doc_type_correct"],
@@ -275,8 +284,29 @@ def write_diagnosis_markdown(
     import sqlalchemy
 
     counts_by_type = Counter(r["expected_doc_type"] for r in records)
+    counts_by_source = Counter(r.get("source", "real") for r in records)
     non_infra = [r for r in records if not (r.get("failure") or {}).get("is_infra")]
     infra_records = [r for r in records if (r.get("failure") or {}).get("is_infra")]
+
+    source_stats: list[dict[str, Any]] = []
+    for src in sorted(counts_by_source):
+        src_subset = [r for r in non_infra if r.get("source", "real") == src]
+        src_cls = sum(1 for r in src_subset if r["doc_type_correct"]) / len(src_subset) if src_subset else 0.0
+        src_fscores: list[float] = []
+        for r in src_subset:
+            scorable = [c for c in r.get("field_comparisons", []) if not c.get("known_schema_gap")]
+            if scorable:
+                src_fscores.append(sum(1 for c in scorable if c["correct"]) / len(scorable))
+        src_fld = sum(src_fscores) / len(src_fscores) if src_fscores else 0.0
+        source_stats.append(
+            {
+                "source": src,
+                "total": counts_by_source[src],
+                "non_infra": len(src_subset),
+                "cls_acc": src_cls,
+                "fld_acc": src_fld,
+            }
+        )
 
     # Per-type metrics (excluding K from accuracy errors as required)
     per_type_stats: dict[str, dict[str, Any]] = {}
@@ -337,8 +367,16 @@ def write_diagnosis_markdown(
             f"`pydantic=={pydantic.__version__}`, `sqlalchemy=={sqlalchemy.__version__}`, "
             f"`rapidocr-onnxruntime=={getattr(rapidocr_onnxruntime, '__version__', 'installed')}`"
         ),
-        f"- **Sample Counts:** {len(records)} total ({dict(counts_by_type)})",
+        f"- **Sample Counts:** {len(records)} total ({dict(counts_by_type)}); Sources: {dict(counts_by_source)}",
         f"- **Infra/Config (Stage K) Separate Count:** {len(infra_records)} sample(s) excluded from classification/extraction error rates.",
+        "",
+        "### Synthetic vs. Real Breakdown",
+        "| Source | Samples | Evaluated (Non-Infra) | Doc-Type Accuracy | Mean Field Accuracy |",
+        "|---|---:|---:|---:|---:|",
+        *[
+            f"| {s['source']} | {s['total']} | {s['non_infra']} | {s['cls_acc']:.1%} | {s['fld_acc']:.1%} |"
+            for s in source_stats
+        ],
         "",
         "## 2. Overall Results Table (Current Pipeline)",
         "| Document Type | Samples | Non-Infra (Evaluated) | Stage K (Infra/Config) | Doc-Type Accuracy | Mean Field Accuracy | Known Schema Gaps (`payment_status`) |",
@@ -428,10 +466,15 @@ def write_diagnosis_markdown(
             "- **[OBSERVED / SAMPLE-DEPENDENT]:** Remaining root causes (`A–J`) depend on empirical field error patterns reported in Sections 2–4.",
             "",
             "## 7. Bugs & Risks Noticed in Existing Code (Reported Only, Not Fixed)",
-            "1. **Bug: API Errors Stored as `doc_type='unknown'`:** In `app/agents/classifier.py` and `app/agents/graph.py`, `404`/`429`/timeout errors inside `classify` catch `LLMValidationError` / `Exception` and overwrite `document.doc_type = DocType.UNKNOWN` (`confidence = 0.000`). **Proposed fix:** record `doc_status = 'failed'` or preserve an explicit `infra_error` marker in `agent_events` / status rather than conflating infrastructure failures with genuine `unknown` document types.",
-            "2. **Risk / Unwired Security Controls:** `app/core/scrubber.py` was built and unit-tested, **and must be wired into main persistence** (not yet modified per rules) before saving `extractions.raw_llm_output`, `extractions.ocr_text`, `extractions.ocr_json`, and `agent_events.input_summary` / `output_summary`.",
-            "3. **Missing Field:** `payment_status` (`paid` / `unpaid` / `unknown`) is absent from `app/schemas/extraction.py` and `app/prompts/extract_invoice_v1.txt`.",
-            "4. **Image Token Limit on Free Tier:** `qwen/qwen3.8-27b` consumes `2,048` input tokens per image (`6,144+` for 3 pages) against tight free-tier TPM limits.",
+            "1. **Bug — API Errors Stored as `doc_type='unknown'` (`app/agents/classifier.py`, `app/agents/graph.py`):** Catch blocks on `LLMValidationError`/`Exception` overwrite `document.doc_type = DocType.UNKNOWN` (`confidence = 0.000`). **Proposed fix:** record `status='failed'` / explicit `infra_error` flag instead of conflating API errors (`404`/`429`/timeout) with unreadable `unknown` document layouts.",
+            "2. **Bug — `ocr_agreement` Reports Invoice Field Names for Cheques & Fails on Handwritten OCR (`app/validators/cross_check.py:94-116`):** `evaluate_ocr_agreement()` appends hardcoded `'invoice_date'` and `'invoice_number'` into `checked` even when validating `Cheque` (`cheque_date`, `cheque_number`), causing `'OCR disagreement on: invoice_date, invoice_number'` on cheques (observed on `images__1.jpg`). **Proposed fix:** parameterize checked field names by `doc_type` (`cheque_date`/`cheque_number` for cheques), AND inspect RapidOCR line confidence on handwritten zones to report `'cross-check unavailable'` rather than `'fail'` when OCR legibility is low.",
+            "3. **Bug — `validate` Stage Conflates Check Failures with Execution Errors (`app/agents/graph.py:546`):** `_validate_node` writes `AgentEvent(node='validate', status='ok' if all_passed else 'error')`. **Proposed fix:** reserve `status='error'` for node/infrastructure exceptions and use a separate status (e.g. `'check_failed'` / `'validation_failed'`) when deterministic validators report `passed=False`.",
+            "4. **Finding — Mapper Direction & Ambiguity Handling vs. Spec Rules (`app/agents/mapper.py`, `app/prompts/map_accounting_v1.txt`, `app/agents/graph.py`):** In the end-to-end DB check, `map_accounting_v1.txt` mapped `images.jpg` (Cash Memo from *Azaan Enterprises* to *Haq Nawaz*) as `direction='received' / Sales Revenue` and `images__1.jpg` (SBI cheque to *Dilip Ranjan*) as `direction='sent' / Miscellaneous Expense`. Because `map_accounting_v1.txt` only receives extracted fields + COA + similar examples (without `organizations.name` / `organizations.gstin`, and `graph.py` has no check routing ambiguous buyer/seller invoices/receipts to review), the LLM guessed org role. Additionally, for cheques lacking upload `cheque_direction`, `mapper.py` still runs and picks `'sent'` before `confidence_gate` forces `needs_review`.",
+            "5. **Bug — `totals` Validator Ignores Per-Line `quantity * unit_price == amount` (`app/validators/accounting.py:40-53`):** `validate_totals` sums `line_items[i].amount` and compares `sum == subtotal` without checking each line's own arithmetic. On `images.jpg`, the *Salt* row had `quantity=1, unit_price=1.50, amount=4.50` (`sum(line_items)=129.00 != subtotal=126.00`), yet `validate_totals` did not pinpoint the inconsistent line item.",
+            "6. **Control Sample Protocol Note:** When labeling the 2 DB control samples, keep the SBI cheque `reference_date` pinned to `2015-02-15` in ground-truth metadata so `cheque_validity` evaluates cleanly without false stale-date failure.",
+            "7. **Risk — Unwired PII/Digit Scrubber:** `app/core/scrubber.py` was built and unit-tested, **and must be wired into main persistence** before saving `extractions.raw_llm_output`, `extractions.ocr_text`, `extractions.ocr_json`, and `agent_events.input_summary` / `output_summary`.",
+            "8. **Missing Field:** `payment_status` (`paid` / `unpaid` / `unknown`) is absent from `app/schemas/extraction.py` and `app/prompts/extract_invoice_v1.txt`.",
+            "9. **Image Token Limit Check:** Live `qwen/qwen3.8-27b` consumed ~`988–1,028` input tokens per single-page preprocessed image (`openai/gpt-oss-120b` used `369–543` output tokens including reasoning). Check actual Console RPM/RPD/TPM/TPD limits before running multi-variant sweeps.",
             "",
             "## 8. Proposed Fix List (Ordered by Expected Gain vs. Effort)",
             "1. **[High Gain / Low Effort]** Pin working active model IDs (`qwen/qwen3.8-27b` vision, `openai/gpt-oss-120b` text) and fail cleanly on `404`/`429` instead of marking `doc_type = 'unknown'`.",
@@ -444,8 +487,8 @@ def write_diagnosis_markdown(
             "- Confirm whether OCR-keyword rules (`E6`) generalize beyond unseen bank/receipt templates once more diverse samples are collected.",
             "",
             "## 10. Appendix: Per-Sample Summary Table",
-            "| Sample ID | File | True Type | Predicted Type | Doc-Type Correct | Failed Fields | Primary Stage | Artifact Folder |",
-            "|---|---|---|---|---|---|---|---|",
+            "| Sample ID | File | Source | True Type | Predicted Type | Doc-Type Correct | Failed Fields | Primary Stage | Artifact Folder |",
+            "|---|---|---|---|---|---|---|---|---|",
         ]
     )
 
@@ -457,8 +500,9 @@ def write_diagnosis_markdown(
             if not c["correct"] and not c.get("known_schema_gap")
         ]
         stage_label = f"{failure['code']} ({failure['name']})" if failure else "PASS"
+        src_tag = r.get("source", "real") + (" (ctrl)" if r.get("is_control") else "")
         lines.append(
-            f"| `{r['sample_id']}` | `{r['filename']}` | {r['expected_doc_type']} | "
+            f"| `{r['sample_id']}` | `{r['filename']}` | {src_tag} | {r['expected_doc_type']} | "
             f"{r['predicted_doc_type']} | {r['doc_type_correct']} | "
             f"{', '.join(failed_list) or 'None'} | {stage_label} | `{r['artifact_dir']}` |"
         )

@@ -120,6 +120,8 @@ def generate_blank_templates(
         template = {
             "doc_type": dtype.value,
             "is_control": is_control,
+            "is_synthetic": False,
+            "source": "real",
             "reference_date": reference_date,
             "actual_outcome_note": None,
             "fields": fields_skeleton,

@@ -94,6 +94,9 @@ class SampleSpec:
     ground_truth_fields: dict[str, Any]
     reference_date: str | None = None
     actual_outcome_note: str | None = None
+    is_synthetic: bool = False
+    source: str = "real"
+    is_control: bool = False
 
 
 def ocr_keyword_classify(ocr_text: str) -> tuple[DocType, float, str]:

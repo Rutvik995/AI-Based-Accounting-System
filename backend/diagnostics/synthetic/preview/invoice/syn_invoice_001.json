@@ -1,0 +1,61 @@
+{
+  "doc_type": "invoice",
+  "is_synthetic": true,
+  "source": "synthetic",
+  "is_control": false,
+  "reference_date": "2026-12-17",
+  "layout": "gst_tax_invoice_classic",
+  "seed": 49,
+  "degradations": {
+    "profile": "phone_photo_mild",
+    "seed": 49,
+    "angle_deg": -2.98,
+    "perspective_strength": 0.0217,
+    "blur_sigma": 0.537,
+    "shadow_strength": 0.199,
+    "contrast_alpha": 0.921,
+    "jpeg_quality": 73
+  },
+  "fields": {
+    "vendor_name": "Kaveri Stationery Traders",
+    "vendor_gstin": "27HAVPM2370H1Z4",
+    "buyer_name": "Aravalli Traders",
+    "buyer_gstin": "07BUPPT6480B1Z7",
+    "invoice_number": "INV-26100",
+    "invoice_date": "2026-12-01",
+    "due_date": null,
+    "line_items": [
+      {
+        "description": "Packaging Adhesive Tape",
+        "quantity": "6",
+        "unit_price": "55.20",
+        "amount": "331.20",
+        "hsn_code": "3919"
+      },
+      {
+        "description": "A4 Copier Paper Ream",
+        "quantity": "4",
+        "unit_price": "245.50",
+        "amount": "982.00",
+        "hsn_code": "4802"
+      },
+      {
+        "description": "Spiral Register Notebooks",
+        "quantity": "5",
+        "unit_price": "75.60",
+        "amount": "378.00",
+        "hsn_code": "4820"
+      }
+    ],
+    "subtotal": "1691.20",
+    "cgst": "152.21",
+    "sgst": "152.21",
+    "igst": "0.00",
+    "total_tax": "304.42",
+    "total_amount": "1995.62",
+    "currency": "INR",
+    "payment_method": "neft",
+    "payment_status": "paid"
+  },
+  "round_off": null
+}

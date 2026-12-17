@@ -1,0 +1,61 @@
+{
+  "doc_type": "receipt",
+  "is_synthetic": true,
+  "source": "synthetic",
+  "is_control": false,
+  "reference_date": "2026-12-17",
+  "layout": "cash_memo_handbill",
+  "seed": 340,
+  "degradations": {
+    "profile": "clean_scan",
+    "seed": 340,
+    "angle_deg": 0.525,
+    "perspective_strength": 0.0,
+    "blur_sigma": 0.0,
+    "shadow_strength": 0.0,
+    "contrast_alpha": 1.0,
+    "jpeg_quality": 86
+  },
+  "fields": {
+    "vendor_name": "Saffron Spice Wholesale",
+    "vendor_gstin": null,
+    "buyer_name": "Indus Crafts Pvt Ltd",
+    "buyer_gstin": null,
+    "invoice_number": "RCP-26103",
+    "invoice_date": "2026-12-10",
+    "due_date": null,
+    "line_items": [
+      {
+        "description": "LED Desk Lamp",
+        "quantity": "2",
+        "unit_price": "640.92",
+        "amount": "1281.84",
+        "hsn_code": null
+      },
+      {
+        "description": "Shipping Carton Boxes",
+        "quantity": "10",
+        "unit_price": "48.57",
+        "amount": "485.70",
+        "hsn_code": null
+      },
+      {
+        "description": "Ballpoint Ink Pens Pack",
+        "quantity": "3",
+        "unit_price": "89.42",
+        "amount": "268.26",
+        "hsn_code": null
+      }
+    ],
+    "subtotal": "2035.80",
+    "cgst": null,
+    "sgst": null,
+    "igst": null,
+    "total_tax": "0.00",
+    "total_amount": "2036.00",
+    "currency": "INR",
+    "payment_method": "upi",
+    "payment_status": "paid"
+  },
+  "round_off": "0.20"
+}

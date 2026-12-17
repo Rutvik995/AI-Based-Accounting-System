@@ -1,0 +1,61 @@
+{
+  "doc_type": "receipt",
+  "is_synthetic": true,
+  "source": "synthetic",
+  "is_control": false,
+  "reference_date": "2026-12-17",
+  "layout": "retail_thermal_receipt",
+  "seed": 243,
+  "degradations": {
+    "profile": "thermal_faded",
+    "seed": 243,
+    "angle_deg": -0.118,
+    "perspective_strength": 0.0185,
+    "blur_sigma": 0.798,
+    "shadow_strength": 0.192,
+    "contrast_alpha": 0.661,
+    "jpeg_quality": 69
+  },
+  "fields": {
+    "vendor_name": "Narmada Office Depot",
+    "vendor_gstin": null,
+    "buyer_name": "Malabar Timber Works",
+    "buyer_gstin": null,
+    "invoice_number": "RCP-26102",
+    "invoice_date": "2026-12-07",
+    "due_date": null,
+    "line_items": [
+      {
+        "description": "LED Desk Lamp",
+        "quantity": "2",
+        "unit_price": "640.75",
+        "amount": "1281.50",
+        "hsn_code": null
+      },
+      {
+        "description": "USB Barcode Scanner",
+        "quantity": "1",
+        "unit_price": "1850.00",
+        "amount": "1850.00",
+        "hsn_code": null
+      },
+      {
+        "description": "Spiral Register Notebooks",
+        "quantity": "5",
+        "unit_price": "75.60",
+        "amount": "378.00",
+        "hsn_code": null
+      }
+    ],
+    "subtotal": "3509.50",
+    "cgst": null,
+    "sgst": null,
+    "igst": null,
+    "total_tax": "0.00",
+    "total_amount": "3509.50",
+    "currency": "INR",
+    "payment_method": "cash",
+    "payment_status": "paid"
+  },
+  "round_off": null
+}

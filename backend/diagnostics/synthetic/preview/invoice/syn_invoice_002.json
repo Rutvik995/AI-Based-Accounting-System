@@ -1,0 +1,61 @@
+{
+  "doc_type": "invoice",
+  "is_synthetic": true,
+  "source": "synthetic",
+  "is_control": false,
+  "reference_date": "2026-12-17",
+  "layout": "gst_interstate_wholesale",
+  "seed": 146,
+  "degradations": {
+    "profile": "angled_shadow_blur",
+    "seed": 146,
+    "angle_deg": 4.213,
+    "perspective_strength": 0.0448,
+    "blur_sigma": 0.886,
+    "shadow_strength": 0.425,
+    "contrast_alpha": 0.876,
+    "jpeg_quality": 62
+  },
+  "fields": {
+    "vendor_name": "Vindhya Cloud Systems LLP",
+    "vendor_gstin": "29LHGPS2507L1ZN",
+    "buyer_name": "Mahanadi Foods Co.",
+    "buyer_gstin": "07EBAPY6617E1ZG",
+    "invoice_number": "INV-26101",
+    "invoice_date": "2026-12-04",
+    "due_date": "2026-12-18",
+    "line_items": [
+      {
+        "description": "A4 Copier Paper Ream",
+        "quantity": "4",
+        "unit_price": "245.67",
+        "amount": "982.68",
+        "hsn_code": "4802"
+      },
+      {
+        "description": "Packaging Adhesive Tape",
+        "quantity": "6",
+        "unit_price": "55.37",
+        "amount": "332.22",
+        "hsn_code": "3919"
+      },
+      {
+        "description": "Spiral Register Notebooks",
+        "quantity": "5",
+        "unit_price": "75.77",
+        "amount": "378.85",
+        "hsn_code": "4820"
+      }
+    ],
+    "subtotal": "1693.75",
+    "cgst": "0.00",
+    "sgst": "0.00",
+    "igst": "304.88",
+    "total_tax": "304.88",
+    "total_amount": "1999.00",
+    "currency": "INR",
+    "payment_method": null,
+    "payment_status": "unpaid"
+  },
+  "round_off": "0.37"
+}

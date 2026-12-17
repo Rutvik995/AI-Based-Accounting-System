@@ -20,6 +20,7 @@ venv/
 # Node / Frontend
 node_modules/
 .next/
+.next-dev/
 out/
 *.tsbuildinfo
 

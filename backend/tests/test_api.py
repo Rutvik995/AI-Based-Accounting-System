@@ -207,6 +207,31 @@ async def test_auth_login_and_org_isolation(api_orgs: dict[str, Any]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_auto_login_issues_token_without_password(
+    db_migrated: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.config import settings
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r_auto = await client.post("/auth/auto")
+        assert r_auto.status_code == 200
+        data = r_auto.json()
+        assert data["access_token"]
+        assert data["email"] == "demo@accounting.local"
+
+        r_docs = await client.get(
+            "/documents",
+            headers={"Authorization": f"Bearer {data['access_token']}"},
+        )
+        assert r_docs.status_code == 200
+
+        monkeypatch.setattr(settings, "ALLOW_AUTO_LOGIN", False)
+        r_disabled = await client.post("/auth/auto")
+        assert r_disabled.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_document_process_approve_corrections_and_reject_flow(
     api_orgs: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -333,8 +333,31 @@ export function clearAuthSession(): void {
   window.localStorage.removeItem(USER_KEY);
 }
 
-async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = getToken();
+let autoSessionInFlight: Promise<string> | null = null;
+
+export async function ensureAutoSession(): Promise<string> {
+  if (autoSessionInFlight) return autoSessionInFlight;
+  autoSessionInFlight = (async () => {
+    const resp = await fetch(`${API_BASE_URL}/auth/auto`, { method: "POST" });
+    if (!resp.ok) {
+      throw new ApiError(resp.status, `Unable to start workspace session (${resp.status})`);
+    }
+    const session = (await resp.json()) as TokenResponse;
+    setAuthSession(session);
+    return session.access_token;
+  })().finally(() => {
+    autoSessionInFlight = null;
+  });
+  return autoSessionInFlight;
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}, allowRetry = true): Promise<T> {
+  const isAuthEndpoint = path === "/auth/login" || path === "/auth/auto";
+  let token = getToken();
+  if (!token && !isAuthEndpoint) {
+    token = await ensureAutoSession();
+  }
+
   const headers = new Headers(init.headers || {});
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
@@ -347,6 +370,12 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers,
   });
+
+  if (resp.status === 401 && !isAuthEndpoint && allowRetry) {
+    clearAuthSession();
+    await ensureAutoSession();
+    return apiFetch<T>(path, init, false);
+  }
 
   if (!resp.ok) {
     let detail = `Request failed (${resp.status})`;
@@ -373,6 +402,10 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  autoSession(): Promise<string> {
+    return ensureAutoSession();
+  },
+
   login(email: string, password: string): Promise<TokenResponse> {
     return apiFetch<TokenResponse>("/auth/login", {
       method: "POST",
@@ -464,14 +497,20 @@ export const api = {
   },
 
   async fetchDocumentImageUrl(documentId: string, page = 1): Promise<string> {
-    const token = getToken();
-    const headers: Record<string, string> = {};
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+    let token = getToken();
+    if (!token) {
+      token = await ensureAutoSession();
     }
-    const resp = await fetch(`${API_BASE_URL}/documents/${documentId}/image?page=${page}`, {
-      headers,
+    let resp = await fetch(`${API_BASE_URL}/documents/${documentId}/image?page=${page}`, {
+      headers: { Authorization: `Bearer ${token}` },
     });
+    if (resp.status === 401) {
+      clearAuthSession();
+      token = await ensureAutoSession();
+      resp = await fetch(`${API_BASE_URL}/documents/${documentId}/image?page=${page}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    }
     if (!resp.ok) {
       throw new ApiError(resp.status, `Failed to load document image (${resp.status})`);
     }

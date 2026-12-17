@@ -1,17 +1,21 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
 import {
   BarChart3,
   BookOpen,
   CheckSquare,
   FileUp,
-  LogOut,
 } from "lucide-react";
 
-import { AuthUser, clearAuthSession, getAuthUser, getToken } from "@/lib/api";
+import {
+  AuthUser,
+  ensureAutoSession,
+  getAuthUser,
+  getToken,
+} from "@/lib/api";
 
 const NAV_ITEMS = [
   { href: "/dashboard", label: "Dashboard", icon: BarChart3 },
@@ -22,30 +26,51 @@ const NAV_ITEMS = [
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const router = useRouter();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [ready, setReady] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+
+  const initWorkspace = useCallback(async () => {
+    setSessionError(null);
+    try {
+      let token = getToken();
+      let u = getAuthUser();
+      if (!token || !u) {
+        await ensureAutoSession();
+        u = getAuthUser();
+      }
+      setUser(u);
+      setReady(true);
+    } catch (err) {
+      setSessionError(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to the backend workspace."
+      );
+    }
+  }, []);
 
   useEffect(() => {
-    const token = getToken();
-    const u = getAuthUser();
-    if (!token || !u) {
-      router.replace("/login");
-      return;
-    }
-    setUser(u);
-    setReady(true);
-  }, [router]);
-
-  function handleLogout() {
-    clearAuthSession();
-    router.replace("/login");
-  }
+    void initWorkspace();
+  }, [initWorkspace]);
 
   if (!ready) {
     return (
-      <div className="min-h-screen flex items-center justify-center text-sm text-slate-500">
-        Checking session...
+      <div className="min-h-screen flex items-center justify-center px-4 text-sm text-slate-500">
+        {sessionError ? (
+          <div className="bg-white border border-red-200 rounded-xl p-5 max-w-md w-full space-y-3 text-center">
+            <p className="text-red-700 font-medium">{sessionError}</p>
+            <button
+              type="button"
+              onClick={() => void initWorkspace()}
+              className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 cursor-pointer"
+            >
+              Retry Connection
+            </button>
+          </div>
+        ) : (
+          "Opening workspace..."
+        )}
       </div>
     );
   }
@@ -84,16 +109,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div className="flex items-center gap-3 text-sm">
             <span className="text-slate-600 hidden sm:inline">
-              {user?.name || user?.email}
+              {user?.name || "Demo Workspace"}
             </span>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-medium cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Sign out
-            </button>
           </div>
         </div>
       </header>

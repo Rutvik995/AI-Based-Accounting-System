@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import {
   BarChart3,
@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 
 import {
+  ApiError,
   AuthUser,
   ensureAutoSession,
   getAuthUser,
@@ -26,6 +27,7 @@ const NAV_ITEMS = [
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [ready, setReady] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
@@ -33,7 +35,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const initWorkspace = useCallback(async () => {
     setSessionError(null);
     try {
-      let token = getToken();
+      const token = getToken();
       let u = getAuthUser();
       if (!token || !u) {
         await ensureAutoSession();
@@ -42,13 +44,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       setUser(u);
       setReady(true);
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+        router.replace("/login");
+        return;
+      }
       setSessionError(
         err instanceof Error
           ? err.message
           : "Unable to connect to the backend workspace."
       );
     }
-  }, []);
+  }, [router]);
 
   useEffect(() => {
     void initWorkspace();

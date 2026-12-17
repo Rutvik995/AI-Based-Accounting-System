@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -12,6 +12,7 @@ from app.models.entities import User
 from app.schemas.auth import LoginRequest, TokenResponse
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+_LOCALHOST_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 def _token_response_for_user(user: User) -> TokenResponse:
@@ -45,13 +46,15 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse
 
 
 @router.post("/auto", response_model=TokenResponse)
-def auto_login(db: Session = Depends(get_db)) -> TokenResponse:
-    """Issue a workspace JWT automatically without requiring an email/password prompt."""
+def auto_login(request: Request, db: Session = Depends(get_db)) -> TokenResponse:
+    """Issue a dev-only workspace JWT when ALLOW_AUTO_LOGIN=true from localhost."""
     if not settings.ALLOW_AUTO_LOGIN:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Automatic workspace login is disabled.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+    client_host = request.client.host if request.client else None
+    forwarded = request.headers.get("x-forwarded-for")
+    if client_host not in _LOCALHOST_HOSTS or forwarded:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Localhost only")
 
     seeded = seed_demo_data(db)
     db.commit()

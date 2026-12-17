@@ -26,8 +26,8 @@ class Settings(BaseSettings):
 
     JWT_SECRET_KEY: str = "dev-insecure-jwt-secret-change-in-env"
     JWT_ALGORITHM: str = "HS256"
-    JWT_EXPIRE_MINUTES: int = Field(default=43200, gt=0)
-    ALLOW_AUTO_LOGIN: bool = True
+    JWT_EXPIRE_MINUTES: int = Field(default=1440, gt=0)
+    ALLOW_AUTO_LOGIN: bool = False
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
 
 

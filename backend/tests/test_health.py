@@ -20,3 +20,5 @@ def test_settings_defaults() -> None:
     assert cfg.STORAGE_DIR == Path("./storage")
     assert cfg.GROQ_VISION_MODEL == ""
     assert cfg.GROQ_TEXT_MODEL == ""
+    assert cfg.ALLOW_AUTO_LOGIN is False
+    assert cfg.JWT_EXPIRE_MINUTES == 1440

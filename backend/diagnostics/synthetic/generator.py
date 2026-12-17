@@ -11,6 +11,7 @@ import numpy as np
 from app.core.scrubber import scrub_data
 from diagnostics.synthetic.degrade import apply_degradation
 from diagnostics.synthetic.templates_html import (
+    HANDWRITING_FONTS,
     INVOICE_RECEIPT_LAYOUTS,
     LAYOUT_RENDERERS,
     make_synthetic_gstin,
@@ -35,10 +36,10 @@ _INVENTED_BUYERS: tuple[tuple[str, str], ...] = (
     ("Malabar Timber Works", "32"),
 )
 
-_INVENTED_BANKS: tuple[tuple[str, str], ...] = (
-    ("Kaveri Gramin Bank", "KAVB0001042"),
-    ("Sahyadri Mercantile Bank", "SAHY0002318"),
-    ("Deccan Citizen Bank", "DECB0004509"),
+_INVENTED_BANKS: tuple[tuple[str, str, str], ...] = (
+    ("Kaveri Gramin Bank", "KAVB0001042", "Shivajinagar Branch, Pune"),
+    ("Sahyadri Mercantile Bank", "SAHY0002318", "Navrangpura Branch, Ahmedabad"),
+    ("Deccan Citizen Bank", "DECB0004509", "Indiranagar Branch, Bengaluru"),
 )
 
 _INVENTED_PAYEES: tuple[str, ...] = (
@@ -91,6 +92,12 @@ def _two_digits_words(n: int) -> str:
     return f"{_TENS[n // 10]} {_UNITS[n % 10]}".strip()
 
 
+def number_to_indian_words_plain(n: int) -> str:
+    if n < 100:
+        return _two_digits_words(n)
+    return f"{_UNITS[n // 100]} Hundred {_two_digits_words(n % 100)}".strip()
+
+
 def number_to_indian_words(amount: Decimal) -> str:
     """Convert positive Decimal amount to Indian English currency words."""
     q = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -126,12 +133,6 @@ def number_to_indian_words(amount: Decimal) -> str:
     return f"{words} Only"
 
 
-def number_to_indian_words_plain(n: int) -> str:
-    if n < 100:
-        return _two_digits_words(n)
-    return f"{_UNITS[n // 100]} Hundred {_two_digits_words(n % 100)}".strip()
-
-
 def _q2(val: Decimal) -> Decimal:
     return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
@@ -147,6 +148,8 @@ def _build_invoice_or_receipt_spec(
     with_round_off: bool,
     payment_status: str,
     reference_date: str,
+    stamp_over_total: bool = False,
+    small_print: bool = False,
 ) -> dict[str, Any]:
     v_name, v_state, v_addr = _INVENTED_VENDORS[idx % len(_INVENTED_VENDORS)]
     b_name, b_state = _INVENTED_BUYERS[(idx + 1) % len(_INVENTED_BUYERS)]
@@ -159,7 +162,6 @@ def _build_invoice_or_receipt_spec(
     for ci in chosen_idxs:
         desc, hsn, base_rate, base_qty = _CATALOG_ITEMS[int(ci)]
         qty = base_qty
-        # Add fractional paisa tweak on round_off samples so subtotal + tax hits paise
         rate = base_rate + (Decimal("0.17") if with_round_off else Decimal("0.00"))
         amt = _q2(qty * rate)
         subtotal += amt
@@ -188,7 +190,6 @@ def _build_invoice_or_receipt_spec(
     if with_round_off:
         rounded = raw_total.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         round_off = _q2(rounded - raw_total)
-        # Ensure non-zero visible round-off within +/- 0.80
         if round_off == Decimal("0.00"):
             round_off = Decimal("0.42")
         total_amount = _q2(raw_total + round_off)
@@ -226,13 +227,21 @@ def _build_invoice_or_receipt_spec(
         "layout": layout,
         "vendor_address": v_addr,
         "round_off": f"{round_off:.2f}" if with_round_off else None,
+        "stamp_over_total": stamp_over_total,
+        "stamp_text": "PAID / VERIFIED" if payment_status == "paid" else "RECEIVED GOODS",
+        "small_print": small_print,
         "reference_date": reference_date,
         "fields": fields,
     }
 
 
-def _build_cheque_spec(idx: int, *, reference_date: str) -> dict[str, Any]:
-    bank_name, ifsc = _INVENTED_BANKS[idx % len(_INVENTED_BANKS)]
+def _build_cheque_spec(
+    idx: int,
+    *,
+    reference_date: str,
+    stamp_overlaps_text: bool = False,
+) -> dict[str, Any]:
+    bank_name, ifsc, branch = _INVENTED_BANKS[idx % len(_INVENTED_BANKS)]
     payee = _INVENTED_PAYEES[idx % len(_INVENTED_PAYEES)]
     amounts = (Decimal("25450.00"), Decimal("102000.00"), Decimal("8750.50"), Decimal("43200.00"))
     amt = amounts[idx % len(amounts)]
@@ -245,7 +254,11 @@ def _build_cheque_spec(idx: int, *, reference_date: str) -> dict[str, Any]:
     return {
         "doc_type": "cheque",
         "layout": "indian_bank_cheque_handwritten",
+        "branch_name": branch,
         "signatory_name": "R. Malhotra",
+        "handwriting_style_idx": idx % len(HANDWRITING_FONTS),
+        "include_stamp": True,
+        "stamp_overlaps_text": stamp_overlaps_text,
         "reference_date": reference_date,
         "fields": {
             "payee_name": payee,
@@ -262,14 +275,72 @@ def _build_cheque_spec(idx: int, *, reference_date: str) -> dict[str, Any]:
     }
 
 
+# Plan covers varied high/mid resolutions (1200-1800 and 2500-3500) + all hard cases.
+# Tuple: (doc_type, layout, gst, interstate, round_off, pay_status, deg_profile, target_long_side, stamp_over_total, small_print)
 _PREVIEW_PLAN = (
-    # (doc_type, layout, use_gst, interstate, round_off, payment_status, degradation_profile)
-    ("invoice", "gst_tax_invoice_classic", True, False, False, "paid", "phone_photo_mild"),
-    ("invoice", "gst_interstate_wholesale", True, True, True, "unpaid", "angled_shadow_blur"),
-    ("receipt", "retail_thermal_receipt", False, False, False, "paid", "thermal_faded"),
-    ("receipt", "cash_memo_handbill", False, False, True, "paid", "clean_scan"),
-    ("cheque", "indian_bank_cheque_handwritten", False, False, False, "unknown", "phone_photo_mild"),
+    ("invoice", "gst_tax_invoice_classic", True, False, False, "paid", "phone_photo_mild", 3200, True, False),
+    ("invoice", "gst_interstate_wholesale", True, True, True, "unpaid", "partial_glare", 2850, False, False),
+    ("receipt", "retail_thermal_receipt", False, False, False, "paid", "folded_crease", 1550, False, True),
+    ("receipt", "cash_memo_handbill", False, False, True, "paid", "cropped_edge", 2950, False, False),
+    ("cheque", "indian_bank_cheque_handwritten", False, False, False, "unknown", "angled_shadow_blur", 3150, True, False),
 )
+
+
+def _balanced_plan_for_count(count: int, rng: np.random.Generator) -> list[tuple[Any, ...]]:
+    if count <= len(_PREVIEW_PLAN):
+        return list(_PREVIEW_PLAN[:count])
+
+    # Build a rich, evenly balanced plan across invoices, receipts, cheques, sizes, and hard cases
+    hard_profiles = (
+        "clean_scan",
+        "phone_photo_mild",
+        "angled_shadow_blur",
+        "thermal_faded",
+        "cropped_edge",
+        "partial_glare",
+        "folded_crease",
+        "tilted_small_print",
+    )
+    high_sizes = (2600, 2900, 3150, 3400)
+    mid_sizes = (1300, 1500, 1750)
+
+    n_inv = count // 3
+    n_rcp = count // 3
+    n_chq = count - n_inv - n_rcp
+
+    plan: list[tuple[Any, ...]] = []
+    for k in range(n_inv):
+        layout = INVOICE_RECEIPT_LAYOUTS[k % 3] if k % 4 != 3 else "pharmacy_grocery_bill"
+        use_gst = k % 5 != 4
+        interstate = layout == "gst_interstate_wholesale"
+        rnd = (k % 2 == 1)
+        pay_st = "unpaid" if (k % 3 == 1) else "paid"
+        prof = hard_profiles[k % len(hard_profiles)]
+        sz = high_sizes[k % len(high_sizes)] if k % 3 != 2 else mid_sizes[k % len(mid_sizes)]
+        stamp_tot = (k % 4 == 1)
+        plan.append(("invoice", layout, use_gst, interstate, rnd, pay_st, prof, sz, stamp_tot, False))
+
+    for k in range(n_rcp):
+        layout = INVOICE_RECEIPT_LAYOUTS[3 + (k % 3)]
+        use_gst = layout == "pharmacy_grocery_bill"
+        rnd = (k % 2 == 0)
+        prof = hard_profiles[(k + 3) % len(hard_profiles)]
+        sz = mid_sizes[k % len(mid_sizes)] if layout == "retail_thermal_receipt" else high_sizes[k % len(high_sizes)]
+        small_p = layout == "retail_thermal_receipt" and (k % 2 == 0)
+        stamp_tot = (k % 5 == 2)
+        plan.append(("receipt", layout, use_gst, False, rnd, "paid", prof, sz, stamp_tot, small_p))
+
+    for k in range(n_chq):
+        prof = hard_profiles[(k + 1) % len(hard_profiles)]
+        if prof == "thermal_faded":
+            prof = "angled_shadow_blur"
+        sz = high_sizes[k % len(high_sizes)] if k % 4 != 3 else mid_sizes[k % len(mid_sizes)]
+        stamp_ov = (k % 2 == 0)
+        plan.append(("cheque", "indian_bank_cheque_handwritten", False, False, False, "unknown", prof, sz, stamp_ov, False))
+
+    # Deterministic shuffle for storage diversity while keeping index stems readable
+    order = rng.permutation(len(plan))
+    return [plan[int(idx)] for idx in order]
 
 
 def generate_synthetic_batch(
@@ -280,30 +351,37 @@ def generate_synthetic_batch(
     reference_date: str = "2026-12-17",
     flat: bool = False,
 ) -> list[dict[str, Any]]:
-    """Generate `count` synthetic degraded documents + paired scrubbed ground-truth JSONs."""
+    """Generate `count` synthetic degraded documents + paired ground-truth JSONs (split=dev)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
 
-    extra_plans = (
-        ("invoice", "gst_modern_minimal", True, False, True, "unpaid", "phone_photo_mild"),
-        ("receipt", "pharmacy_grocery_bill", True, False, True, "paid", "angled_shadow_blur"),
-        ("invoice", "gst_tax_invoice_classic", False, False, False, "unpaid", "clean_scan"),
-        ("cheque", "indian_bank_cheque_handwritten", False, False, False, "unknown", "angled_shadow_blur"),
-    )
-    full_plan = _PREVIEW_PLAN + extra_plans
-
+    plan = _balanced_plan_for_count(count, rng)
     manifest: list[dict[str, Any]] = []
-    for i in range(count):
+
+    for i, item_cfg in enumerate(plan):
         item_seed = seed + i * 97 + 7
-        dtype, layout, use_gst, interstate, rnd_off, pay_stat, deg_profile = full_plan[i % len(full_plan)]
-        if i >= len(_PREVIEW_PLAN) and dtype in ("invoice", "receipt"):
-            layout = INVOICE_RECEIPT_LAYOUTS[i % len(INVOICE_RECEIPT_LAYOUTS)]
+        (
+            dtype,
+            layout,
+            use_gst,
+            interstate,
+            rnd_off,
+            pay_stat,
+            deg_profile,
+            target_long_side,
+            stamp_over,
+            small_print,
+        ) = item_cfg
 
         if dtype == "cheque":
-            spec = _build_cheque_spec(i, reference_date=reference_date)
-            html_str = render_cheque_html(spec)
-            win_w, win_h = 1050, 620
+            spec = _build_cheque_spec(
+                i,
+                reference_date=reference_date,
+                stamp_overlaps_text=stamp_over,
+            )
+            html_str = render_cheque_html(spec, seed=item_seed)
+            win_w, win_h = 1040, 560
         else:
             spec = _build_invoice_or_receipt_spec(
                 i,
@@ -315,17 +393,26 @@ def generate_synthetic_batch(
                 with_round_off=rnd_off,
                 payment_status=pay_stat,
                 reference_date=reference_date,
+                stamp_over_total=stamp_over,
+                small_print=small_print,
             )
             renderer = LAYOUT_RENDERERS[layout]
             html_str = renderer(spec)
-            win_w, win_h = (540, 1200) if layout == "retail_thermal_receipt" else (960, 1250)
+            win_w, win_h = (520, 1100) if layout == "retail_thermal_receipt" else (920, 1200)
 
-        clean_img = render_html_to_image(html_str, window_width=win_w, window_height=win_h)
+        clean_img = render_html_to_image(
+            html_str,
+            window_width=win_w,
+            window_height=win_h,
+            target_long_side=target_long_side,
+        )
+        base_size = [clean_img.width, clean_img.height]
         degraded_img, deg_params = apply_degradation(
             clean_img,
             seed=item_seed,
             profile=deg_profile,
         )
+        final_size = [degraded_img.width, degraded_img.height]
 
         sub_dir = out_dir if flat else (out_dir / dtype)
         sub_dir.mkdir(parents=True, exist_ok=True)
@@ -338,12 +425,21 @@ def generate_synthetic_batch(
         gt_payload = scrub_data(
             {
                 "doc_type": dtype,
+                "split": "dev",
                 "is_synthetic": True,
                 "source": "synthetic",
                 "is_control": False,
                 "reference_date": reference_date,
                 "layout": layout,
                 "seed": item_seed,
+                "target_long_side": target_long_side,
+                "base_size_px": base_size,
+                "final_size_px": final_size,
+                "hard_case": {
+                    "profile": deg_profile,
+                    "stamp_over_text": stamp_over,
+                    "small_print": small_print,
+                },
                 "degradations": deg_params,
                 "fields": spec["fields"],
                 "round_off": spec.get("round_off"),
@@ -355,11 +451,14 @@ def generate_synthetic_batch(
             {
                 "stem": stem,
                 "doc_type": dtype,
+                "split": "dev",
                 "layout": layout,
                 "image_path": str(img_path),
                 "json_path": str(json_path),
-                "size_px": f"{degraded_img.width}x{degraded_img.height}",
+                "base_size_px": f"{base_size[0]}x{base_size[1]}",
+                "final_size_px": f"{final_size[0]}x{final_size[1]}",
                 "degradation": deg_params,
+                "stamp_over_text": stamp_over,
                 "payment_status": spec["fields"].get("payment_status"),
                 "round_off": spec.get("round_off"),
             }
@@ -370,7 +469,7 @@ def generate_synthetic_batch(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate synthetic Indian financial documents with seeded degradations and ground-truth JSONs"
+        description="Generate synthetic Indian financial documents (split=dev) with seeded degradations"
     )
     parser.add_argument("--out", default="diagnostics/synthetic/preview", help="Output folder")
     parser.add_argument("--count", type=int, default=5, help="Number of documents to generate")

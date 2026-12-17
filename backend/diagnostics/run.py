@@ -81,7 +81,7 @@ def discover_samples(samples_dir: Path) -> list[SampleSpec]:
         if not json_path.exists():
             continue
 
-        raw_gt = json.loads(json_path.read_text(encoding="utf-8"))
+        raw_gt = json.loads(json_path.read_text(encoding="utf-8-sig"))
         folder_guess = _DIR_TO_DEFAULT_TYPE.get(path.parent.name.lower())
         raw_dtype = str(raw_gt.get("doc_type") or (folder_guess.value if folder_guess else "unknown")).lower()
         if raw_dtype == "statement":
@@ -503,19 +503,37 @@ def diagnose_sample(
     finish_reasons = [
         c.finish_reason for c in (cls_call, ext_call) if c is not None and c.finish_reason is not None
     ]
-    failure = classify_failure_stage(
-        expected_doc_type=sample.expected_doc_type.value,
-        predicted_doc_type=pred_doc_type.value,
-        errors=errors,
-        schema_errors=all_schema_errs,
-        ocr_text=ocr_text,
-        field_comparisons=field_comps,
-        validation_results=val_results,
-        raw_llm_responses=raw_texts,
-        finish_reasons=finish_reasons,
-        image_width=int(orig_meta.get("width") or 0),
-        image_height=int(orig_meta.get("height") or 0),
-    )
+    is_labeled = sample.expected_doc_type != DocType.UNKNOWN
+    if is_labeled:
+        failure = classify_failure_stage(
+            expected_doc_type=sample.expected_doc_type.value,
+            predicted_doc_type=pred_doc_type.value,
+            errors=errors,
+            schema_errors=all_schema_errs,
+            ocr_text=ocr_text,
+            field_comparisons=field_comps,
+            validation_results=val_results,
+            raw_llm_responses=raw_texts,
+            finish_reasons=finish_reasons,
+            image_width=int(orig_meta.get("width") or 0),
+            image_height=int(orig_meta.get("height") or 0),
+        )
+    elif errors and is_infra_error(" | ".join(errors)):
+        failure = classify_failure_stage(
+            expected_doc_type=sample.expected_doc_type.value,
+            predicted_doc_type=pred_doc_type.value,
+            errors=errors,
+            schema_errors=all_schema_errs,
+            ocr_text=ocr_text,
+            field_comparisons=field_comps,
+            validation_results=val_results,
+            raw_llm_responses=raw_texts,
+            finish_reasons=finish_reasons,
+            image_width=int(orig_meta.get("width") or 0),
+            image_height=int(orig_meta.get("height") or 0),
+        )
+    else:
+        failure = None
 
     failure_dict = (
         {

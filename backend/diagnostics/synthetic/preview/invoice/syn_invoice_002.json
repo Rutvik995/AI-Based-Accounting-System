@@ -1,20 +1,38 @@
 {
   "doc_type": "invoice",
+  "split": "dev",
   "is_synthetic": true,
   "source": "synthetic",
   "is_control": false,
   "reference_date": "2026-12-17",
   "layout": "gst_interstate_wholesale",
   "seed": 146,
+  "target_long_side": 2850,
+  "base_size_px": [
+    2850,
+    1498
+  ],
+  "final_size_px": [
+    3106,
+    1754
+  ],
+  "hard_case": {
+    "profile": "partial_glare",
+    "stamp_over_text": false,
+    "small_print": false
+  },
   "degradations": {
-    "profile": "angled_shadow_blur",
+    "profile": "partial_glare",
     "seed": 146,
-    "angle_deg": 4.213,
-    "perspective_strength": 0.0448,
-    "blur_sigma": 0.886,
-    "shadow_strength": 0.425,
-    "contrast_alpha": 0.876,
-    "jpeg_quality": 62
+    "angle_deg": 1.803,
+    "perspective_strength": 0.0244,
+    "blur_sigma": 0.0,
+    "shadow_strength": 0.154,
+    "glare_strength": 0.665,
+    "crease_strength": 0.0,
+    "cropped_edge_side": null,
+    "contrast_alpha": 1.0,
+    "jpeg_quality": 66
   },
   "fields": {
     "vendor_name": "Vindhya Cloud Systems LLP",

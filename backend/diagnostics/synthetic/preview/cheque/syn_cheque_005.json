@@ -1,20 +1,38 @@
 {
   "doc_type": "cheque",
+  "split": "dev",
   "is_synthetic": true,
   "source": "synthetic",
   "is_control": false,
   "reference_date": "2026-12-17",
   "layout": "indian_bank_cheque_handwritten",
   "seed": 437,
+  "target_long_side": 3150,
+  "base_size_px": [
+    3150,
+    1513
+  ],
+  "final_size_px": [
+    3434,
+    1797
+  ],
+  "hard_case": {
+    "profile": "angled_shadow_blur",
+    "stamp_over_text": true,
+    "small_print": false
+  },
   "degradations": {
-    "profile": "phone_photo_mild",
+    "profile": "angled_shadow_blur",
     "seed": 437,
-    "angle_deg": 3.565,
-    "perspective_strength": 0.0219,
-    "blur_sigma": 0.627,
-    "shadow_strength": 0.134,
-    "contrast_alpha": 0.95,
-    "jpeg_quality": 71
+    "angle_deg": 5.523,
+    "perspective_strength": 0.0444,
+    "blur_sigma": 2.745,
+    "shadow_strength": 0.299,
+    "glare_strength": 0.0,
+    "crease_strength": 0.0,
+    "cropped_edge_side": null,
+    "contrast_alpha": 0.897,
+    "jpeg_quality": 52
   },
   "fields": {
     "payee_name": "Narmada Office Depot",

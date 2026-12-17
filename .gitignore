@@ -7,6 +7,12 @@
 storage/
 backend/storage/
 
+# Diagnostic samples & bulk generated images (prevent third-party/real docs or large datasets from being committed)
+backend/diagnostics/samples/*
+!backend/diagnostics/samples/README.md
+backend/diagnostics/synthetic/batches/
+backend/diagnostics/synthetic/generated/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -1,20 +1,38 @@
 {
   "doc_type": "receipt",
+  "split": "dev",
   "is_synthetic": true,
   "source": "synthetic",
   "is_control": false,
   "reference_date": "2026-12-17",
   "layout": "retail_thermal_receipt",
   "seed": 243,
+  "target_long_side": 1550,
+  "base_size_px": [
+    1550,
+    1037
+  ],
+  "final_size_px": [
+    1690,
+    1177
+  ],
+  "hard_case": {
+    "profile": "folded_crease",
+    "stamp_over_text": false,
+    "small_print": true
+  },
   "degradations": {
-    "profile": "thermal_faded",
+    "profile": "folded_crease",
     "seed": 243,
-    "angle_deg": -0.118,
-    "perspective_strength": 0.0185,
-    "blur_sigma": 0.798,
-    "shadow_strength": 0.192,
-    "contrast_alpha": 0.661,
-    "jpeg_quality": 69
+    "angle_deg": -0.148,
+    "perspective_strength": 0.0243,
+    "blur_sigma": 0.0,
+    "shadow_strength": 0.0,
+    "glare_strength": 0.0,
+    "crease_strength": 0.998,
+    "cropped_edge_side": null,
+    "contrast_alpha": 0.808,
+    "jpeg_quality": 73
   },
   "fields": {
     "vendor_name": "Narmada Office Depot",

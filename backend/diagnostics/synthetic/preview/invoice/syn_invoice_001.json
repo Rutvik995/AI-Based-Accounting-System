@@ -1,18 +1,36 @@
 {
   "doc_type": "invoice",
+  "split": "dev",
   "is_synthetic": true,
   "source": "synthetic",
   "is_control": false,
   "reference_date": "2026-12-17",
   "layout": "gst_tax_invoice_classic",
   "seed": 49,
+  "target_long_side": 3200,
+  "base_size_px": [
+    3200,
+    1923
+  ],
+  "final_size_px": [
+    3488,
+    2211
+  ],
+  "hard_case": {
+    "profile": "phone_photo_mild",
+    "stamp_over_text": true,
+    "small_print": false
+  },
   "degradations": {
     "profile": "phone_photo_mild",
     "seed": 49,
-    "angle_deg": -2.98,
+    "angle_deg": -2.861,
     "perspective_strength": 0.0217,
-    "blur_sigma": 0.537,
+    "blur_sigma": 1.456,
     "shadow_strength": 0.199,
+    "glare_strength": 0.0,
+    "crease_strength": 0.0,
+    "cropped_edge_side": null,
     "contrast_alpha": 0.921,
     "jpeg_quality": 73
   },

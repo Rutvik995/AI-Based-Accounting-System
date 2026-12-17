@@ -1,20 +1,38 @@
 {
   "doc_type": "receipt",
+  "split": "dev",
   "is_synthetic": true,
   "source": "synthetic",
   "is_control": false,
   "reference_date": "2026-12-17",
   "layout": "cash_memo_handbill",
   "seed": 340,
+  "target_long_side": 2950,
+  "base_size_px": [
+    2950,
+    1444
+  ],
+  "final_size_px": [
+    3216,
+    1629
+  ],
+  "hard_case": {
+    "profile": "cropped_edge",
+    "stamp_over_text": false,
+    "small_print": false
+  },
   "degradations": {
-    "profile": "clean_scan",
+    "profile": "cropped_edge",
     "seed": 340,
-    "angle_deg": 0.525,
-    "perspective_strength": 0.0,
+    "angle_deg": -2.907,
+    "perspective_strength": 0.0266,
     "blur_sigma": 0.0,
-    "shadow_strength": 0.0,
+    "shadow_strength": 0.18,
+    "glare_strength": 0.0,
+    "crease_strength": 0.0,
+    "cropped_edge_side": "bottom",
     "contrast_alpha": 1.0,
-    "jpeg_quality": 86
+    "jpeg_quality": 77
   },
   "fields": {
     "vendor_name": "Saffron Spice Wholesale",
